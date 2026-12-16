@@ -209,4 +209,55 @@ mod flash_loan {
             assert_eq!(fl.flash_loan(a.bob, 100, a.charlie, vec![]), Err(Error::TokenNotSupported));
         }
     }
+
+    #[cfg(test)]
+    mod coverage_extra_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> { ink::env::test::default_accounts::<ink::env::DefaultEnvironment>() }
+        fn set_caller(c: AccountId) { ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c); }
+
+        #[ink::test]
+        fn fee_is_capped_at_ten_thousand_bps() {
+            let a = accounts(); set_caller(a.alice);
+            let mut fl = FlashLoan::new();
+            fl.set_fee_bps(50_000).unwrap();
+            assert_eq!(fl.fee_bps(), 10_000);
+        }
+
+        #[ink::test]
+        fn admin_only_controls_reject_other_callers() {
+            let a = accounts(); set_caller(a.alice);
+            let mut fl = FlashLoan::new();
+            set_caller(a.bob);
+            assert_eq!(fl.register_token(a.charlie, true), Err(Error::Unauthorized));
+            assert_eq!(fl.withdraw_fees(a.charlie), Err(Error::Unauthorized));
+            assert!(!fl.is_supported(a.charlie));
+        }
+
+        #[ink::test]
+        fn token_can_be_unregistered() {
+            let a = accounts(); set_caller(a.alice);
+            let mut fl = FlashLoan::new();
+            fl.register_token(a.bob, true).unwrap();
+            fl.register_token(a.bob, false).unwrap();
+            assert!(!fl.is_supported(a.bob));
+            assert_eq!(fl.flash_loan(a.bob, 10, a.charlie, vec![]), Err(Error::TokenNotSupported));
+        }
+
+        #[ink::test]
+        fn zero_amount_loan_is_rejected() {
+            let a = accounts(); set_caller(a.alice);
+            let mut fl = FlashLoan::new();
+            fl.register_token(a.bob, true).unwrap();
+            assert_eq!(fl.flash_loan(a.bob, 0, a.charlie, vec![]), Err(Error::InsufficientLiquidity));
+        }
+
+        #[ink::test]
+        fn withdraw_with_no_fees_returns_zero() {
+            let a = accounts(); set_caller(a.alice);
+            let mut fl = FlashLoan::new();
+            assert_eq!(fl.accumulated_fee(a.bob), 0);
+            assert_eq!(fl.withdraw_fees(a.bob), Ok(0));
+        }
+    }
 }
