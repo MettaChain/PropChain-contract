@@ -8,6 +8,9 @@
 
 use ink::storage::Mapping;
 
+
+#[cfg(test)]
+mod coverage_tests;
 #[ink::contract]
 mod propchain_lending {
     use super::*;
