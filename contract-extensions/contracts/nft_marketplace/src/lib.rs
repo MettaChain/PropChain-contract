@@ -186,5 +186,75 @@ mod nft_marketplace {
             set_caller(a.bob);
             assert!(m.accept_offer(oid).is_ok());
         }
+
+        /// Alice is admin (1% fee); Bob owns token 1 and lists it for 1000 until block 10.
+        fn listed() -> (NftMarketplace, u64) {
+            let a = accounts();
+            set_caller(a.alice);
+            set_block(1);
+            let mut m = NftMarketplace::new(100);
+            m.register_owner(1, a.bob).unwrap();
+            set_caller(a.bob);
+            let id = m.list_nft(1, 1000, 10).unwrap();
+            (m, id)
+        }
+
+        #[ink::test]
+        fn admin_actions_and_listing_require_the_right_caller() {
+            let a = accounts();
+            let (mut m, id) = listed();
+            set_caller(a.charlie);
+            assert_eq!(m.register_owner(1, a.charlie), Err(Error::Unauthorized));
+            assert_eq!(m.set_fee_bps(0), Err(Error::Unauthorized));
+            assert_eq!(m.list_nft(1, 1, 10), Err(Error::Unauthorized));
+            assert_eq!(m.cancel_listing(id), Err(Error::Unauthorized));
+            assert!(m.get_listing(id).unwrap().active);
+        }
+
+        #[ink::test]
+        fn invalid_purchases_are_rejected() {
+            let a = accounts();
+            let (mut m, id) = listed();
+            set_caller(a.charlie);
+            set_value(999);
+            assert_eq!(m.buy_nft(id), Err(Error::WrongPrice));
+            assert_eq!(m.buy_nft(99), Err(Error::NotFound));
+            set_value(1000);
+            set_block(11);
+            assert_eq!(m.buy_nft(id), Err(Error::Expired));
+            set_block(10);
+            assert_eq!(m.buy_nft(id), Ok(()));
+            assert_eq!(m.buy_nft(id), Err(Error::Inactive));
+        }
+
+        #[ink::test]
+        fn cancelled_listing_cannot_be_bought() {
+            let a = accounts();
+            let (mut m, id) = listed();
+            assert_eq!(m.cancel_listing(id), Ok(()));
+            set_caller(a.charlie);
+            set_value(1000);
+            assert_eq!(m.buy_nft(id), Err(Error::Inactive));
+        }
+
+        #[ink::test]
+        fn offers_can_only_be_cancelled_by_the_buyer_once() {
+            let a = accounts();
+            let (mut m, _) = listed();
+            set_caller(a.charlie);
+            set_value(0);
+            assert_eq!(m.place_offer(1, 500, 10), Err(Error::WrongPrice));
+            set_value(500);
+            let offer = m.place_offer(1, 500, 10).unwrap();
+
+            set_caller(a.django);
+            assert_eq!(m.accept_offer(offer), Err(Error::Unauthorized));
+            assert_eq!(m.cancel_offer(offer), Err(Error::Unauthorized));
+            set_caller(a.charlie);
+            assert_eq!(m.cancel_offer(offer), Ok(()));
+            assert_eq!(m.cancel_offer(offer), Err(Error::Inactive));
+            set_caller(a.bob);
+            assert_eq!(m.accept_offer(offer), Err(Error::Inactive));
+        }
     }
 }
