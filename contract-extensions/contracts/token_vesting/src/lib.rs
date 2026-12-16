@@ -138,5 +138,80 @@ mod token_vesting {
             let unvested = v.revoke(a.bob).unwrap();
             assert_eq!(unvested, 600);
         }
+
+        /// Alice (admin) grants Bob 1000 over 100 blocks: cliff 10, released every 10.
+        fn granted() -> TokenVesting {
+            let a = accounts();
+            set_caller(a.alice);
+            set_block(0);
+            let mut v = TokenVesting::new(a.django);
+            v.add_beneficiary(a.bob, 1000, 10, 100, 10).unwrap();
+            v
+        }
+
+        #[ink::test]
+        fn beneficiary_claims_in_steps_until_fully_vested() {
+            let a = accounts();
+            let mut v = granted();
+            set_caller(a.bob);
+
+            set_block(55);
+            assert_eq!(v.claim(), Ok(500));
+            assert_eq!(v.claim(), Err(Error::NothingToClaim));
+            set_block(100);
+            assert_eq!(v.claim(), Ok(500));
+            assert_eq!(v.get_schedule(a.bob).unwrap().claimed, 1000);
+        }
+
+        #[ink::test]
+        fn nothing_can_be_claimed_before_the_cliff_or_without_a_schedule() {
+            let a = accounts();
+            let mut v = granted();
+            set_block(9);
+            set_caller(a.bob);
+            assert_eq!(v.claim(), Err(Error::NothingToClaim));
+            set_caller(a.charlie);
+            assert_eq!(v.claim(), Err(Error::NotFound));
+        }
+
+        #[ink::test]
+        fn only_admin_can_add_and_revoke() {
+            let a = accounts();
+            let mut v = granted();
+            set_caller(a.bob);
+            assert_eq!(
+                v.add_beneficiary(a.charlie, 1, 0, 1, 1),
+                Err(Error::Unauthorized)
+            );
+            assert_eq!(v.revoke(a.bob), Err(Error::Unauthorized));
+            assert_eq!(v.get_schedule(a.charlie), None);
+            assert!(!v.get_schedule(a.bob).unwrap().revoked);
+        }
+
+        #[ink::test]
+        fn invalid_and_duplicate_schedules_are_rejected() {
+            let a = accounts();
+            let mut v = granted();
+            for (amount, duration, interval) in [(0, 10, 1), (10, 0, 1), (10, 10, 0)] {
+                assert_eq!(
+                    v.add_beneficiary(a.charlie, amount, 0, duration, interval),
+                    Err(Error::InvalidSchedule)
+                );
+            }
+            assert_eq!(
+                v.add_beneficiary(a.bob, 1, 0, 1, 1),
+                Err(Error::AlreadyExists)
+            );
+        }
+
+        #[ink::test]
+        fn revoke_rejects_unknown_and_repeated_calls() {
+            let a = accounts();
+            let mut v = granted();
+            assert_eq!(v.revoke(a.charlie), Err(Error::NotFound));
+            set_block(50);
+            assert_eq!(v.revoke(a.bob), Ok(500));
+            assert_eq!(v.revoke(a.bob), Err(Error::InvalidSchedule));
+        }
     }
 }
