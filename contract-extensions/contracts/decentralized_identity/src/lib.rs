@@ -98,4 +98,51 @@ mod decentralized_identity {
             assert_eq!(c.register([3; 32]), Err(Error::AlreadyRegistered));
         }
     }
+
+    #[cfg(test)]
+    mod prismn_coverage_tests {
+        use super::*;
+
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> {
+            ink::env::test::default_accounts::<ink::env::DefaultEnvironment>()
+        }
+        fn set_caller(caller: AccountId) {
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(caller);
+        }
+
+        #[ink::test]
+        fn update_rejects_zero_document() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut c = DecentralizedIdentity::new();
+            c.register([1; 32]).unwrap();
+            assert_eq!(c.update([0; 32]), Err(Error::InvalidDocument));
+            assert_eq!(c.document_of(a.alice), Some([1; 32]));
+        }
+
+        #[ink::test]
+        fn revoke_twice_fails_and_allows_reregistration() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut c = DecentralizedIdentity::new();
+            c.register([1; 32]).unwrap();
+            c.revoke().unwrap();
+            assert_eq!(c.revoke(), Err(Error::NotRegistered));
+            c.register([5; 32]).unwrap();
+            assert_eq!(c.document_of(a.alice), Some([5; 32]));
+        }
+
+        #[ink::test]
+        fn identities_are_independent_per_account() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut c = DecentralizedIdentity::new();
+            c.register([1; 32]).unwrap();
+            set_caller(a.bob);
+            c.register([2; 32]).unwrap();
+            assert_eq!(c.document_of(a.alice), Some([1; 32]));
+            assert_eq!(c.document_of(a.bob), Some([2; 32]));
+            assert_eq!(c.document_of(a.charlie), None);
+        }
+    }
 }
