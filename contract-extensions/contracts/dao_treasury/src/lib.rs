@@ -132,4 +132,87 @@ mod dao_treasury {
             assert!(t.get_proposal(id).unwrap().approved);
         }
     }
+
+    #[cfg(test)]
+    mod coverage_extra_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> { ink::env::test::default_accounts::<ink::env::DefaultEnvironment>() }
+        fn set_caller(c: AccountId) { ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c); }
+        fn hash() -> Hash { Hash::from([7u8; 32]) }
+
+        #[ink::test]
+        fn proposal_ids_increment_and_start_unapproved() {
+            let a = accounts(); set_caller(a.alice);
+            let mut t = DaoTreasury::new(a.django);
+            assert_eq!(t.propose_spending(a.bob, 100, hash()), Ok(1));
+            assert_eq!(t.propose_spending(a.bob, 200, hash()), Ok(2));
+            let p = t.get_proposal(1).unwrap();
+            assert!(!p.approved && !p.executed && !p.rejected);
+            assert_eq!(p.amount, 100);
+            assert!(t.get_proposal(99).is_none());
+        }
+
+        #[ink::test]
+        fn auto_approve_threshold_applies_only_at_or_below_limit() {
+            let a = accounts(); set_caller(a.alice);
+            let mut t = DaoTreasury::new(a.django);
+            t.set_auto_approve_threshold(100).unwrap();
+            let low = t.propose_spending(a.bob, 100, hash()).unwrap();
+            let high = t.propose_spending(a.bob, 101, hash()).unwrap();
+            assert!(t.get_proposal(low).unwrap().approved);
+            assert!(!t.get_proposal(high).unwrap().approved);
+        }
+
+        #[ink::test]
+        fn only_admin_can_set_threshold() {
+            let a = accounts(); set_caller(a.alice);
+            let mut t = DaoTreasury::new(a.django);
+            set_caller(a.bob);
+            assert_eq!(t.set_auto_approve_threshold(5), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn approve_requires_governance_or_admin() {
+            let a = accounts(); set_caller(a.alice);
+            let mut t = DaoTreasury::new(a.django);
+            let id = t.propose_spending(a.bob, 10, hash()).unwrap();
+            set_caller(a.bob);
+            assert_eq!(t.approve_proposal(id), Err(Error::Unauthorized));
+            set_caller(a.django);
+            assert_eq!(t.approve_proposal(id), Ok(()));
+            assert!(t.get_proposal(id).unwrap().approved);
+        }
+
+        #[ink::test]
+        fn unknown_proposal_returns_not_found() {
+            let a = accounts(); set_caller(a.alice);
+            let mut t = DaoTreasury::new(a.django);
+            assert_eq!(t.approve_proposal(42), Err(Error::NotFound));
+            assert_eq!(t.reject_proposal(42), Err(Error::NotFound));
+            assert_eq!(t.execute_proposal(42), Err(Error::NotFound));
+        }
+
+        #[ink::test]
+        fn reject_blocks_further_handling() {
+            let a = accounts(); set_caller(a.alice);
+            let mut t = DaoTreasury::new(a.django);
+            let id = t.propose_spending(a.bob, 10, hash()).unwrap();
+            set_caller(a.bob);
+            assert_eq!(t.reject_proposal(id), Err(Error::Unauthorized));
+            set_caller(a.alice);
+            assert_eq!(t.reject_proposal(id), Ok(()));
+            assert!(t.get_proposal(id).unwrap().rejected);
+            assert_eq!(t.reject_proposal(id), Err(Error::AlreadyHandled));
+            assert_eq!(t.approve_proposal(id), Err(Error::AlreadyHandled));
+            assert_eq!(t.execute_proposal(id), Err(Error::AlreadyHandled));
+        }
+
+        #[ink::test]
+        fn execute_requires_approval() {
+            let a = accounts(); set_caller(a.alice);
+            let mut t = DaoTreasury::new(a.django);
+            let id = t.propose_spending(a.bob, 10, hash()).unwrap();
+            assert_eq!(t.execute_proposal(id), Err(Error::NotApproved));
+        }
+    }
 }
