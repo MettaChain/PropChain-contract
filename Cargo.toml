@@ -4,19 +4,17 @@ members = [
     "contracts/traits",
     "contracts/proxy",
     "contracts/factory",
-    "contracts/escrow",
     "contracts/ipfs-metadata",
     "security-audit",
     "contracts/oracle",
     "contracts/bridge",
-    "contracts/property-token",
     "contracts/insurance",
     "contracts/analytics",
     "contracts/fees",
     "contracts/dex",
+    "contracts/common",
     "contracts/compliance_registry",
     "contracts/property-management",
-    "contracts/tax-compliance",
     "contracts/fractional",
     "contracts/prediction-market",
     "contracts/identity",
@@ -28,9 +26,14 @@ members = [
     "contracts/database",
     "contracts/third-party",
     "contracts/staking",
-    "contracts/hello-world", # Added this
+    "contracts/version-registry",
+    "contracts/sanctions",
+    "contracts/gdpr",
+    "contracts/mock-oracle",
+    "contracts/monitoring", # Used as a path-dep by the tests crate
+    "contracts/rental-yield",
     "tests",
-    "indexer",
+    "economic-models", # Kani target: value-movement models (issue #1209)
 ]
 resolver = "2"
 
@@ -46,7 +49,6 @@ version = "1.0.0"
 ink = { version = "5.0.0", default-features = false }
 scale = { package = "parity-scale-codec", version = "3.6.9", default-features = false, features = ["derive"] }
 scale-info = { version = "2.10.0", default-features = false, features = ["derive"] }
-soroban-sdk = "22.0.10"
 
 [profile.release]
 overflow-checks = true # Changed to true for better math safety in lending

@@ -1,19 +1,24 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std, no_main)]
 #![allow(
     clippy::needless_borrows_for_generic_args,
     clippy::too_many_arguments,
-    clippy::upper_case_acronyms
+    clippy::upper_case_acronyms,
+    dead_code
 )]
 
-use propchain_traits::ComplianceChecker;
-use propchain_traits::*;
+use propchain_traits::{ComplianceChecker, *};
+
+#[cfg(test)]
+mod coverage_tests;
 
 #[ink::contract]
-mod compliance_registry {
-    use super::*;
+pub mod compliance_registry {
     use ink::prelude::vec::Vec;
     use ink::storage::Mapping;
     use propchain_traits::ComplianceOperation;
+
+    use super::*;
 
     /// Represents the verification status of a user
     #[derive(Debug, PartialEq, Eq, Clone, Copy, scale::Encode, scale::Decode)]
@@ -42,6 +47,52 @@ mod compliance_registry {
         Singapore,
         UAE,
         Other,
+    }
+
+    /// Supported operations that can be enabled/disabled per jurisdiction
+    #[derive(Debug, PartialEq, Eq, Clone, Copy, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub enum AllowedOperation {
+        Transfer,
+        ListForSale,
+        Purchase,
+        CreateEscrow,
+        ReleaseEscrow,
+        BridgeTransfer,
+        UpdateMetadata,
+        RegisterProperty,
+    }
+
+    /// Matrix of allowed operations for a jurisdiction
+    #[derive(Debug, Clone, Copy, scale::Encode, scale::Decode, Default)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub struct OperationsMatrix {
+        pub transfer: bool,
+        pub list_for_sale: bool,
+        pub purchase: bool,
+        pub create_escrow: bool,
+        pub release_escrow: bool,
+        pub bridge_transfer: bool,
+        pub update_metadata: bool,
+        pub register_property: bool,
+    }
+
+    /// Token jurisdiction configuration
+    #[derive(Debug, Clone, Copy, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub struct TokenJurisdictionConfig {
+        pub jurisdiction: Jurisdiction,
+        pub operations: OperationsMatrix,
+        pub is_active: bool,
     }
 
     /// Risk level assessment
@@ -270,6 +321,16 @@ mod compliance_registry {
         kyc_metrics: KycMetrics,
         /// KYC funnel metrics scoped by jurisdiction
         jurisdiction_kyc_metrics: Mapping<Jurisdiction, KycMetrics>,
+        /// Merkle root of the sanctions list for on-chain verification
+        sanctions_list_merkle_root: [u8; 32],
+        /// Cache of screening results per account
+        screening_cache: Mapping<AccountId, ScreeningResult>,
+        /// TTL for cached screening results in seconds
+        screening_cache_ttl: u64,
+        /// Per-token jurisdiction configuration: tokenId -> TokenJurisdictionConfig
+        token_jurisdictions: Mapping<u64, TokenJurisdictionConfig>,
+        /// Operations matrix for each jurisdiction (default rules)
+        jurisdiction_operations: Mapping<Jurisdiction, OperationsMatrix>,
     }
 
     /// Errors
@@ -298,6 +359,14 @@ mod compliance_registry {
         InvalidDocumentType,
         /// Jurisdiction not supported
         JurisdictionNotSupported,
+        /// Sanctions check failed
+        SanctionsCheckFailed,
+        /// Operation not allowed for this token's jurisdiction
+        OperationNotAllowed,
+        /// Token not found in jurisdiction registry
+        TokenNotFound,
+        /// Invalid operation specified
+        InvalidOperation,
     }
 
     impl core::fmt::Display for Error {
@@ -314,6 +383,12 @@ mod compliance_registry {
                 Error::InvalidRiskScore => write!(f, "Invalid risk score"),
                 Error::InvalidDocumentType => write!(f, "Invalid document type"),
                 Error::JurisdictionNotSupported => write!(f, "Jurisdiction not supported"),
+                Error::SanctionsCheckFailed => write!(f, "Sanctions check failed"),
+                Error::OperationNotAllowed => {
+                    write!(f, "Operation not allowed for this token's jurisdiction")
+                }
+                Error::TokenNotFound => write!(f, "Token not found in jurisdiction registry"),
+                Error::InvalidOperation => write!(f, "Invalid operation specified"),
             }
         }
     }
@@ -354,6 +429,18 @@ mod compliance_registry {
                 Error::JurisdictionNotSupported => {
                     propchain_traits::errors::compliance_codes::COMPLIANCE_JURISDICTION_NOT_SUPPORTED
                 }
+                Error::SanctionsCheckFailed => {
+                    propchain_traits::errors::compliance_codes::COMPLIANCE_SANCTIONS_CHECK_FAILED
+                }
+                Error::OperationNotAllowed => {
+                    propchain_traits::errors::compliance_codes::COMPLIANCE_SANCTIONS_CHECK_FAILED + 1
+                }
+                Error::TokenNotFound => {
+                    propchain_traits::errors::compliance_codes::COMPLIANCE_SANCTIONS_CHECK_FAILED + 2
+                }
+                Error::InvalidOperation => {
+                    propchain_traits::errors::compliance_codes::COMPLIANCE_SANCTIONS_CHECK_FAILED + 3
+                }
             }
         }
 
@@ -382,6 +469,14 @@ mod compliance_registry {
                 Error::JurisdictionNotSupported => {
                     "The specified jurisdiction is not currently supported"
                 }
+                Error::SanctionsCheckFailed => "The account has failed sanctions screening",
+                Error::OperationNotAllowed => {
+                    "The requested operation is not allowed for this token's jurisdiction"
+                }
+                Error::TokenNotFound => {
+                    "The specified token ID was not found in the jurisdiction registry"
+                }
+                Error::InvalidOperation => "The specified operation is invalid or not recognized",
             }
         }
 
@@ -402,6 +497,10 @@ mod compliance_registry {
                 Error::InvalidRiskScore => "compliance.invalid_risk_score",
                 Error::InvalidDocumentType => "compliance.invalid_document_type",
                 Error::JurisdictionNotSupported => "compliance.jurisdiction_not_supported",
+                Error::SanctionsCheckFailed => "compliance.sanctions_check_failed",
+                Error::OperationNotAllowed => "compliance.operation_not_allowed",
+                Error::TokenNotFound => "compliance.token_not_found",
+                Error::InvalidOperation => "compliance.invalid_operation",
             }
         }
     }
@@ -472,6 +571,38 @@ mod compliance_registry {
         account: AccountId,
         jurisdiction_code: u32,
         outstanding_tax: Balance,
+        timestamp: Timestamp,
+    }
+
+    #[ink(event)]
+    pub struct AddressFlagged {
+        #[ink(topic)]
+        account: AccountId,
+        status: ScreeningStatus,
+        matched_lists: Vec<SanctionsList>,
+        timestamp: u64,
+    }
+
+    #[ink(event)]
+    pub struct SanctionsListUpdated {
+        merkle_root: [u8; 32],
+        updated_by: AccountId,
+        timestamp: u64,
+    }
+
+    #[ink(event)]
+    pub struct TokenJurisdictionUpdated {
+        #[ink(topic)]
+        token_id: u64,
+        jurisdiction: Jurisdiction,
+        is_active: bool,
+        timestamp: Timestamp,
+    }
+
+    #[ink(event)]
+    pub struct JurisdictionOperationsUpdated {
+        #[ink(topic)]
+        jurisdiction: Jurisdiction,
         timestamp: Timestamp,
     }
 
@@ -557,6 +688,39 @@ mod compliance_registry {
         pub lists_checked: Vec<u8>,
     }
 
+    /// Screening result for an address
+    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub struct ScreeningResult {
+        pub account: AccountId,
+        pub status: ScreeningStatus,
+        pub matched_lists: Vec<SanctionsList>,
+        pub match_details: String,
+        pub screened_at: u64,
+        pub expires_at: u64,
+    }
+
+    /// Screening status
+    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub enum ScreeningStatus {
+        Cleared,
+        Flagged,
+        Blocked,
+        /// The account has compliance data but has never been screened against
+        /// the sanctions lists. `ComplianceData::sanctions_checked` defaults to
+        /// `false` for a freshly verified account, so before this variant
+        /// existed an unscreened account was indistinguishable from a confirmed
+        /// match and both were reported as `Blocked` (#1136).
+        NotScreened,
+    }
+
     impl Default for ComplianceRegistry {
         fn default() -> Self {
             Self::new()
@@ -589,10 +753,17 @@ mod compliance_registry {
                 tax_compliance_status: Mapping::default(),
                 kyc_metrics: KycMetrics::default(),
                 jurisdiction_kyc_metrics: Mapping::default(),
+                sanctions_list_merkle_root: [0u8; 32],
+                screening_cache: Mapping::default(),
+                screening_cache_ttl: 3600,
+                token_jurisdictions: Mapping::default(),
+                jurisdiction_operations: Mapping::default(),
             };
 
             // Initialize default jurisdiction rules
             registry.init_default_jurisdiction_rules();
+            // Initialize default jurisdiction operations matrices
+            registry.init_default_jurisdiction_operations();
             registry
         }
 
@@ -660,6 +831,99 @@ mod compliance_registry {
                     minimum_verification_level: 4,
                     data_retention_days: 1825, // 5 years
                     requires_biometric: true,
+                },
+            );
+        }
+
+        /// Initialize default operation matrices for each jurisdiction
+        fn init_default_jurisdiction_operations(&mut self) {
+            // US: Most operations allowed except bridge transfers by default
+            self.jurisdiction_operations.insert(
+                &Jurisdiction::US,
+                &OperationsMatrix {
+                    transfer: true,
+                    list_for_sale: true,
+                    purchase: true,
+                    create_escrow: true,
+                    release_escrow: true,
+                    bridge_transfer: false, // Restrict cross-chain in US
+                    update_metadata: true,
+                    register_property: true,
+                },
+            );
+
+            // EU: All operations allowed with full compliance
+            self.jurisdiction_operations.insert(
+                &Jurisdiction::EU,
+                &OperationsMatrix {
+                    transfer: true,
+                    list_for_sale: true,
+                    purchase: true,
+                    create_escrow: true,
+                    release_escrow: true,
+                    bridge_transfer: true,
+                    update_metadata: true,
+                    register_property: true,
+                },
+            );
+
+            // UK: Similar to EU
+            self.jurisdiction_operations.insert(
+                &Jurisdiction::UK,
+                &OperationsMatrix {
+                    transfer: true,
+                    list_for_sale: true,
+                    purchase: true,
+                    create_escrow: true,
+                    release_escrow: true,
+                    bridge_transfer: true,
+                    update_metadata: true,
+                    register_property: true,
+                },
+            );
+
+            // Singapore: Bridge transfers restricted but others allowed
+            self.jurisdiction_operations.insert(
+                &Jurisdiction::Singapore,
+                &OperationsMatrix {
+                    transfer: true,
+                    list_for_sale: true,
+                    purchase: true,
+                    create_escrow: true,
+                    release_escrow: true,
+                    bridge_transfer: false, // MAS regulations restrict cross-chain
+                    update_metadata: true,
+                    register_property: true,
+                },
+            );
+
+            // UAE: Similar to Singapore
+            self.jurisdiction_operations.insert(
+                &Jurisdiction::UAE,
+                &OperationsMatrix {
+                    transfer: true,
+                    list_for_sale: true,
+                    purchase: true,
+                    create_escrow: true,
+                    release_escrow: true,
+                    bridge_transfer: false,
+                    update_metadata: true,
+                    register_property: true,
+                },
+            );
+
+            // Other jurisdictions: Conservative defaults
+            self.jurisdiction_operations.insert(
+                &Jurisdiction::Other,
+                &OperationsMatrix {
+                    transfer: true,
+                    list_for_sale: true,
+                    purchase: true,
+                    create_escrow: true,
+                    release_escrow: true,
+                    bridge_transfer: false,
+                    update_metadata: true,
+                    register_property: true,
                 },
             );
         }
@@ -1387,6 +1651,161 @@ mod compliance_registry {
             Ok(())
         }
 
+        // ========== Jurisdiction-aware feature flags per tokenId ==========
+
+        /// Helper to convert AllowedOperation to the corresponding boolean in OperationsMatrix
+        fn get_operation_flag(
+            matrix: &OperationsMatrix,
+            operation: AllowedOperation,
+        ) -> Result<bool> {
+            match operation {
+                AllowedOperation::Transfer => Ok(matrix.transfer),
+                AllowedOperation::ListForSale => Ok(matrix.list_for_sale),
+                AllowedOperation::Purchase => Ok(matrix.purchase),
+                AllowedOperation::CreateEscrow => Ok(matrix.create_escrow),
+                AllowedOperation::ReleaseEscrow => Ok(matrix.release_escrow),
+                AllowedOperation::BridgeTransfer => Ok(matrix.bridge_transfer),
+                AllowedOperation::UpdateMetadata => Ok(matrix.update_metadata),
+                AllowedOperation::RegisterProperty => Ok(matrix.register_property),
+            }
+        }
+
+        /// Set or update jurisdiction configuration for a token (admin only)
+        #[ink(message)]
+        pub fn set_token_jurisdiction(
+            &mut self,
+            token_id: u64,
+            jurisdiction: Jurisdiction,
+        ) -> Result<()> {
+            self.ensure_owner()?;
+
+            // Get default operations matrix for this jurisdiction
+            let operations = self
+                .jurisdiction_operations
+                .get(jurisdiction)
+                .ok_or(Error::JurisdictionNotSupported)?;
+
+            let config = TokenJurisdictionConfig {
+                jurisdiction,
+                operations,
+                is_active: true,
+            };
+
+            self.token_jurisdictions.insert(token_id, &config);
+
+            self.env().emit_event(TokenJurisdictionUpdated {
+                token_id,
+                jurisdiction,
+                is_active: true,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Update operations matrix for a jurisdiction (admin only)
+        #[ink(message)]
+        pub fn set_jurisdiction_operations(
+            &mut self,
+            jurisdiction: Jurisdiction,
+            operations: OperationsMatrix,
+        ) -> Result<()> {
+            self.ensure_owner()?;
+
+            self.jurisdiction_operations
+                .insert(jurisdiction, &operations);
+
+            self.env().emit_event(JurisdictionOperationsUpdated {
+                jurisdiction,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Check if a specific operation is allowed for a token
+        #[ink(message)]
+        pub fn is_operation_allowed(
+            &self,
+            token_id: u64,
+            operation: AllowedOperation,
+        ) -> Result<bool> {
+            let config = self
+                .token_jurisdictions
+                .get(token_id)
+                .ok_or(Error::TokenNotFound)?;
+
+            if !config.is_active {
+                return Ok(false);
+            }
+
+            Self::get_operation_flag(&config.operations, operation)
+        }
+
+        /// Get the full allowed operations matrix for a token (for marketplace consumers)
+        #[ink(message)]
+        pub fn get_token_operations_matrix(&self, token_id: u64) -> Result<OperationsMatrix> {
+            let config = self
+                .token_jurisdictions
+                .get(token_id)
+                .ok_or(Error::TokenNotFound)?;
+            Ok(config.operations)
+        }
+
+        /// Get token's jurisdiction configuration
+        #[ink(message)]
+        pub fn get_token_jurisdiction(&self, token_id: u64) -> Result<TokenJurisdictionConfig> {
+            self.token_jurisdictions
+                .get(token_id)
+                .ok_or(Error::TokenNotFound)
+        }
+
+        /// Deactivate a token's jurisdiction configuration (disable all operations)
+        #[ink(message)]
+        pub fn deactivate_token(&mut self, token_id: u64) -> Result<()> {
+            self.ensure_owner()?;
+
+            let mut config = self
+                .token_jurisdictions
+                .get(token_id)
+                .ok_or(Error::TokenNotFound)?;
+
+            config.is_active = false;
+            self.token_jurisdictions.insert(token_id, &config);
+
+            self.env().emit_event(TokenJurisdictionUpdated {
+                token_id,
+                jurisdiction: config.jurisdiction,
+                is_active: false,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Reactivate a previously deactivated token
+        #[ink(message)]
+        pub fn reactivate_token(&mut self, token_id: u64) -> Result<()> {
+            self.ensure_owner()?;
+
+            let mut config = self
+                .token_jurisdictions
+                .get(token_id)
+                .ok_or(Error::TokenNotFound)?;
+
+            config.is_active = true;
+            self.token_jurisdictions.insert(token_id, &config);
+
+            self.env().emit_event(TokenJurisdictionUpdated {
+                token_id,
+                jurisdiction: config.jurisdiction,
+                is_active: true,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
         /// Compliance reporting and audit trail: full report for an account
         #[ink(message)]
         pub fn get_compliance_report(&self, account: AccountId) -> Option<ComplianceReport> {
@@ -1486,6 +1905,151 @@ mod compliance_registry {
                 failed: 0,
                 lists_checked,
             }
+        }
+
+        /// Screen an address against sanctions lists with caching
+        #[ink(message)]
+        pub fn screen_address(&mut self, account: AccountId) -> Result<ScreeningResult> {
+            let now = self.env().block_timestamp();
+
+            // Check cache first
+            if let Some(cached) = self.screening_cache.get(account) {
+                if now < cached.expires_at {
+                    return Ok(cached);
+                }
+            }
+
+            // Perform screening against compliance data
+            let result = self.perform_screening(account, now)?;
+
+            // Cache the result
+            let ttl_ms = self.screening_cache_ttl * 1000;
+            let mut screened = result.clone();
+            screened.expires_at = now.saturating_add(ttl_ms);
+            self.screening_cache.insert(account, &screened);
+
+            // Emit event if flagged or blocked
+            match screened.status {
+                ScreeningStatus::Flagged | ScreeningStatus::Blocked => {
+                    self.env().emit_event(AddressFlagged {
+                        account: screened.account,
+                        status: screened.status.clone(),
+                        matched_lists: screened.matched_lists.clone(),
+                        timestamp: now,
+                    });
+                }
+                _ => {}
+            }
+
+            Ok(screened)
+        }
+
+        /// Perform the actual screening logic
+        ///
+        /// Status and `matched_lists` are derived from stored state only:
+        ///
+        /// - never screened (no sanctions audit entry) -> `NotScreened`, no lists
+        /// - screened and prohibited                -> `Blocked`, the list that matched
+        /// - screened and high risk                  -> `Flagged`, the list that raised the flag
+        /// - screened and clear                     -> `Cleared`, no lists
+        ///
+        /// `matched_lists` therefore names lists that actually matched instead of
+        /// repeating the list a verifier happened to check (#1136).
+        fn perform_screening(&self, account: AccountId, now: u64) -> Result<ScreeningResult> {
+            if let Some(data) = self.compliance_data.get(account) {
+                let screened = self.has_sanctions_screening(account);
+
+                let status = if !screened {
+                    ScreeningStatus::NotScreened
+                } else if !data.sanctions_checked || data.risk_level == RiskLevel::Prohibited {
+                    ScreeningStatus::Blocked
+                } else if data.risk_level == RiskLevel::High {
+                    ScreeningStatus::Flagged
+                } else {
+                    ScreeningStatus::Cleared
+                };
+
+                // A list is only reported as matched when the screening found a
+                // match or a flag on it.
+                let matched_lists = match &status {
+                    ScreeningStatus::Flagged | ScreeningStatus::Blocked => {
+                        vec![data.sanctions_list_checked]
+                    }
+                    ScreeningStatus::Cleared | ScreeningStatus::NotScreened => Vec::new(),
+                };
+
+                let match_details = match &status {
+                    ScreeningStatus::Cleared => "No sanctions match found".into(),
+                    ScreeningStatus::Flagged => "Potential sanctions match detected".into(),
+                    ScreeningStatus::Blocked => "Confirmed sanctions match".into(),
+                    ScreeningStatus::NotScreened => "Account has not been screened".into(),
+                };
+
+                let ttl_ms = self.screening_cache_ttl * 1000;
+                Ok(ScreeningResult {
+                    account,
+                    status,
+                    matched_lists,
+                    match_details,
+                    screened_at: now,
+                    expires_at: now.saturating_add(ttl_ms),
+                })
+            } else {
+                Err(Error::NotVerified)
+            }
+        }
+
+        /// Whether a sanctions screening has ever been recorded for this account.
+        ///
+        /// `ComplianceData::sanctions_checked` stores the *outcome* of the last
+        /// screening, not whether one happened: a never-screened account and a
+        /// confirmed match both hold `false`. `update_sanctions_status` is the only
+        /// writer of that field and it appends a sanctions audit entry (`action ==
+        /// 2`) every time, so the audit log is the record of whether screening
+        /// happened at all. Reading it costs one pass over the account's own audit
+        /// entries.
+        fn has_sanctions_screening(&self, account: AccountId) -> bool {
+            let count = self.audit_log_count.get(account).unwrap_or(0);
+            (0..count).any(|index| {
+                self.audit_logs
+                    .get((account, index))
+                    .is_some_and(|log| log.action == 2)
+            })
+        }
+
+        /// Update the sanctions list merkle root (admin only)
+        #[ink(message)]
+        pub fn update_sanctions_list(&mut self, merkle_root: [u8; 32]) -> Result<()> {
+            self.ensure_owner()?;
+            self.sanctions_list_merkle_root = merkle_root;
+
+            self.env().emit_event(SanctionsListUpdated {
+                merkle_root,
+                updated_by: self.env().caller(),
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Set the screening cache TTL in seconds (admin only)
+        #[ink(message)]
+        pub fn set_screening_cache_ttl(&mut self, ttl_seconds: u64) -> Result<()> {
+            self.ensure_owner()?;
+            self.screening_cache_ttl = ttl_seconds;
+            Ok(())
+        }
+
+        /// Get cached screening result for an account
+        #[ink(message)]
+        pub fn get_cached_screening(&self, account: AccountId) -> Option<ScreeningResult> {
+            if let Some(cached) = self.screening_cache.get(account) {
+                let now = self.env().block_timestamp();
+                if now < cached.expires_at {
+                    return Some(cached);
+                }
+            }
+            None
         }
 
         // === Helper Functions ===
@@ -2119,6 +2683,367 @@ mod compliance_registry {
             assert_eq!(metrics.converted_requests, 1);
             assert_eq!(metrics.successful_verifications, 1);
             assert_eq!(metrics.verification_rate_bips, 10_000);
+        }
+
+        // Issue #528: Sanctions screening integration tests
+
+        #[ink::test]
+        fn screen_compliant_account_returns_cleared() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x10; 32]);
+            let kyc_hash = [0u8; 32];
+
+            contract
+                .submit_verification(
+                    user,
+                    Jurisdiction::US,
+                    kyc_hash,
+                    RiskLevel::Low,
+                    DocumentType::Passport,
+                    BiometricMethod::FaceRecognition,
+                    10,
+                )
+                .expect("submit verification");
+
+            contract
+                .update_sanctions_status(user, true, SanctionsList::OFAC)
+                .expect("update sanctions status");
+
+            let result = contract.screen_address(user).expect("screen address");
+            assert_eq!(result.status, ScreeningStatus::Cleared);
+            assert_eq!(result.account, user);
+            assert!(result.expires_at > 0);
+            assert!(
+                result.matched_lists.is_empty(),
+                "a cleared account must not report a matched list"
+            );
+        }
+
+        /// A verified account that has never been sanctions-screened is not a
+        /// confirmed match; before #1136 it screened as `Blocked`.
+        #[ink::test]
+        fn screen_unscreened_account_returns_not_screened() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x14; 32]);
+            let kyc_hash = [0u8; 32];
+
+            contract
+                .submit_verification(
+                    user,
+                    Jurisdiction::US,
+                    kyc_hash,
+                    RiskLevel::Low,
+                    DocumentType::Passport,
+                    BiometricMethod::FaceRecognition,
+                    10,
+                )
+                .expect("submit verification");
+
+            let result = contract.screen_address(user).expect("screen address");
+            assert_eq!(result.status, ScreeningStatus::NotScreened);
+            assert!(
+                result.matched_lists.is_empty(),
+                "an unscreened account cannot have matched a list"
+            );
+            assert_eq!(result.match_details, "Account has not been screened");
+        }
+
+        #[ink::test]
+        fn screen_sanctioned_account_returns_blocked() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x11; 32]);
+            let kyc_hash = [0u8; 32];
+
+            contract
+                .submit_verification(
+                    user,
+                    Jurisdiction::US,
+                    kyc_hash,
+                    RiskLevel::Low,
+                    DocumentType::Passport,
+                    BiometricMethod::FaceRecognition,
+                    10,
+                )
+                .expect("submit verification");
+
+            contract
+                .update_sanctions_status(user, false, SanctionsList::OFAC)
+                .expect("update sanctions status");
+
+            let result = contract.screen_address(user).expect("screen address");
+            assert_eq!(result.status, ScreeningStatus::Blocked);
+            assert!(!result.matched_lists.is_empty());
+            assert_eq!(
+                result.matched_lists,
+                vec![SanctionsList::OFAC],
+                "a blocked account must name the list that matched"
+            );
+        }
+
+        /// A high-risk account that cleared screening is flagged against the
+        /// list that raised the flag, not reported as a confirmed match.
+        #[ink::test]
+        fn screen_high_risk_account_is_flagged_with_the_list_checked() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x15; 32]);
+            let kyc_hash = [0u8; 32];
+
+            contract
+                .submit_verification(
+                    user,
+                    Jurisdiction::EU,
+                    kyc_hash,
+                    RiskLevel::High,
+                    DocumentType::Passport,
+                    BiometricMethod::FaceRecognition,
+                    10,
+                )
+                .expect("submit verification");
+
+            contract
+                .update_sanctions_status(user, true, SanctionsList::EU)
+                .expect("update sanctions status");
+
+            let result = contract.screen_address(user).expect("screen address");
+            assert_eq!(result.status, ScreeningStatus::Flagged);
+            assert_eq!(result.matched_lists, vec![SanctionsList::EU]);
+        }
+
+        #[ink::test]
+        fn screen_unverified_account_returns_error() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x12; 32]);
+
+            let result = contract.screen_address(user);
+            assert_eq!(result, Err(Error::NotVerified));
+        }
+
+        #[ink::test]
+        fn screening_cache_returns_cached_result() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x13; 32]);
+            let kyc_hash = [0u8; 32];
+
+            contract
+                .submit_verification(
+                    user,
+                    Jurisdiction::US,
+                    kyc_hash,
+                    RiskLevel::Low,
+                    DocumentType::Passport,
+                    BiometricMethod::FaceRecognition,
+                    10,
+                )
+                .expect("submit verification");
+
+            contract
+                .update_sanctions_status(user, true, SanctionsList::OFAC)
+                .expect("update sanctions status");
+
+            let first = contract.screen_address(user).expect("first screen");
+            let cached = contract.get_cached_screening(user).expect("cached result");
+            assert_eq!(first, cached);
+        }
+
+        #[ink::test]
+        fn update_sanctions_list_admin_only() {
+            let mut contract = ComplianceRegistry::new();
+            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
+
+            // Owner can update
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
+            let root = [1u8; 32];
+            contract
+                .update_sanctions_list(root)
+                .expect("owner should be able to update");
+
+            // Non-owner cannot update
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
+            let new_root = [2u8; 32];
+            let result = contract.update_sanctions_list(new_root);
+            assert_eq!(result, Err(Error::NotAuthorized));
+        }
+
+        #[ink::test]
+        fn set_screening_cache_ttl_admin_only() {
+            let mut contract = ComplianceRegistry::new();
+            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
+
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
+            contract
+                .set_screening_cache_ttl(7200)
+                .expect("owner should be able to set TTL");
+
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
+            let result = contract.set_screening_cache_ttl(1800);
+            assert_eq!(result, Err(Error::NotAuthorized));
+        }
+
+        // =====================================================================
+        // Tax module + revocation gating (Issue #996)
+        // =====================================================================
+
+        /// Fully verify a user through KYC, AML, sanctions and consent so that
+        /// only tax/revocation state decides the compliance gate.
+        fn fully_verify(contract: &mut ComplianceRegistry, user: AccountId) {
+            contract
+                .submit_verification(
+                    user,
+                    Jurisdiction::US,
+                    [0u8; 32],
+                    RiskLevel::Low,
+                    DocumentType::Passport,
+                    BiometricMethod::FaceRecognition,
+                    15,
+                )
+                .expect("verification submission");
+            let aml_factors = AMLRiskFactors {
+                pep_status: false,
+                high_risk_country: false,
+                suspicious_transaction_pattern: false,
+                large_transaction_volume: false,
+                source_of_funds_verified: true,
+            };
+            contract
+                .update_aml_status(user, true, aml_factors)
+                .expect("AML update");
+            contract
+                .update_sanctions_status(user, true, SanctionsList::OFAC)
+                .expect("sanctions update");
+            contract
+                .update_consent(user, ConsentStatus::Given)
+                .expect("consent update");
+        }
+
+        #[ink::test]
+        fn tax_module_status_flows_into_require_compliance() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x21; 32]);
+            fully_verify(&mut contract, user);
+            assert!(contract.require_compliance(user).is_ok());
+
+            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
+
+            // Only the owner, verifiers or registered tax modules may sync
+            // tax status.
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.django);
+            assert_eq!(
+                contract.update_tax_compliance_status(
+                    user,
+                    TaxComplianceStatus {
+                        jurisdiction_code: 840,
+                        reporting_period: 2026,
+                        last_checked_at: 0,
+                        last_payment_at: 0,
+                        outstanding_tax: 500,
+                        reporting_submitted: false,
+                        legal_documents_verified: false,
+                        clearance_expiry: 0,
+                        violation_count: 0,
+                    }
+                ),
+                Err(Error::NotAuthorized)
+            );
+
+            // Owner registers a dedicated tax module.
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(AccountId::from([0x01; 32]));
+            contract
+                .set_tax_module(accounts.charlie, true)
+                .expect("owner registers tax module");
+
+            // The module reports outstanding tax: the gate must close...
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.charlie);
+            contract
+                .update_tax_compliance_status(
+                    user,
+                    TaxComplianceStatus {
+                        jurisdiction_code: 840,
+                        reporting_period: 2026,
+                        last_checked_at: 1_000,
+                        last_payment_at: 900,
+                        outstanding_tax: 500,
+                        reporting_submitted: false,
+                        legal_documents_verified: false,
+                        clearance_expiry: 0,
+                        violation_count: 1,
+                    },
+                )
+                .expect("tax module sync");
+            let synced = contract.get_tax_compliance_status(user).unwrap();
+            assert_eq!(synced.outstanding_tax, 500);
+            assert_eq!(synced.jurisdiction_code, 840);
+            assert!(!contract.is_compliant(user));
+            assert_eq!(contract.require_compliance(user), Err(Error::NotVerified));
+
+            // ...and clears once the account is fully tax compliant.
+            contract
+                .update_tax_compliance_status(
+                    user,
+                    TaxComplianceStatus {
+                        jurisdiction_code: 840,
+                        reporting_period: 2026,
+                        last_checked_at: 2_000,
+                        last_payment_at: 2_000,
+                        outstanding_tax: 0,
+                        reporting_submitted: true,
+                        legal_documents_verified: true,
+                        clearance_expiry: 5_000,
+                        violation_count: 1,
+                    },
+                )
+                .expect("tax module clear");
+            assert!(contract.is_compliant(user));
+            assert!(contract.require_compliance(user).is_ok());
+
+            // A clearance certificate also expires: past its expiry the gate
+            // closes again even with zero outstanding tax.
+            ink::env::test::set_block_timestamp::<ink::env::DefaultEnvironment>(6_000);
+            assert!(!contract.is_compliant(user));
+            assert_eq!(contract.require_compliance(user), Err(Error::NotVerified));
+
+            // clearance_expiry == 0 means "never expires".
+            contract
+                .update_tax_compliance_status(
+                    user,
+                    TaxComplianceStatus {
+                        jurisdiction_code: 840,
+                        reporting_period: 2026,
+                        last_checked_at: 6_000,
+                        last_payment_at: 6_000,
+                        outstanding_tax: 0,
+                        reporting_submitted: true,
+                        legal_documents_verified: true,
+                        clearance_expiry: 0,
+                        violation_count: 1,
+                    },
+                )
+                .expect("permanent clearance sync");
+            assert!(contract.require_compliance(user).is_ok());
+        }
+
+        #[ink::test]
+        fn revoked_verification_fails_require_compliance() {
+            let mut contract = ComplianceRegistry::new();
+            let user = AccountId::from([0x22; 32]);
+            fully_verify(&mut contract, user);
+            assert!(contract.require_compliance(user).is_ok());
+
+            // Revoking flips the stored status to Rejected and closes the
+            // compliance gate for every consumer.
+            contract
+                .revoke_verification(user)
+                .expect("revocation of verified account");
+            let data = contract.get_compliance_data(user).unwrap();
+            assert_eq!(data.status, VerificationStatus::Rejected);
+            assert!(!contract.is_compliant(user));
+            assert_eq!(contract.require_compliance(user), Err(Error::NotVerified));
+
+            // Revoking an unknown account fails cleanly.
+            let stranger = AccountId::from([0x23; 32]);
+            assert_eq!(
+                contract.revoke_verification(stranger),
+                Err(Error::NotVerified)
+            );
         }
     }
 }

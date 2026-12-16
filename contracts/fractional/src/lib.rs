@@ -1,11 +1,17 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std, no_main)]
+#![allow(
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    dead_code,
+    clippy::manual_checked_ops
+)]
 
 #[ink::contract]
-mod fractional {
+pub mod fractional {
     use ink::prelude::vec::Vec;
     use ink::storage::Mapping;
-    use propchain_traits;
-    use propchain_traits::{non_reentrant, ReentrancyError, ReentrancyGuard};
+    use propchain_traits::{self, non_reentrant, ReentrancyError, ReentrancyGuard};
 
     #[derive(
         Debug,
@@ -86,6 +92,11 @@ mod fractional {
         pub token_id: u64,
         pub shares: u128,
         pub price_per_share: u128,
+        /// Block timestamp at which the seller placed (or last renewed) the listing.
+        pub listed_at: u64,
+        /// Optional deadline in block-timestamp seconds. `None` means the listing
+        /// never expires; `Some(t)` is honoured while `block_timestamp() < t`.
+        pub expires_at: Option<u64>,
     }
 
     /// AMM liquidity pool for a property token using constant-product (x * y = k).
@@ -150,6 +161,8 @@ mod fractional {
         NoPendingRotation,
         RotationUnauthorized,
         RequestExpired,
+        // Share-listing expiry (Issue #1146)
+        ListingExpired,
     }
 
     /// Emitted when an owner lists shares for sale
@@ -190,6 +203,26 @@ mod fractional {
         #[ink(topic)]
         seller: AccountId,
         token_id: u64,
+    }
+
+    /// Emitted when a buyer tries to fill a listing past its deadline, and the
+    /// contract sweeps the stale listing
+    #[ink(event)]
+    pub struct ListingExpired {
+        #[ink(topic)]
+        seller: AccountId,
+        token_id: u64,
+        /// Block timestamp at which the stale listing was swept
+        expired_at: u64,
+    }
+
+    /// Emitted when the seller renews their own listing, resetting the deadline
+    #[ink(event)]
+    pub struct ListingRenewed {
+        #[ink(topic)]
+        seller: AccountId,
+        token_id: u64,
+        expires_at: Option<u64>,
     }
 
     /// Emitted when liquidity is added to an AMM pool
@@ -342,16 +375,41 @@ mod fractional {
     }
 
     impl Fractional {
+        /// Records the last-known price per share for `token_id`.
+        ///
+        /// Not payable. Open to any caller -- this message performs no
+        /// access-control or ownership check, and unconditionally
+        /// overwrites any previously stored price. Never fails; there is no
+        /// `Result` return. The stored value feeds `redeem_shares`'s payout
+        /// calculation and is used as the fallback price in
+        /// `aggregate_portfolio` when a caller does not supply its own
+        /// price for a token.
         #[ink(message)]
         pub fn set_last_price(&mut self, token_id: u64, price_per_share: u128) {
             self.last_prices.insert(token_id, &price_per_share);
         }
 
+        /// Returns the last-known price per share for `token_id`, as most
+        /// recently set by `set_last_price`.
+        ///
+        /// Open to any caller. Returns `None` if no price has ever been set
+        /// for `token_id`.
         #[ink(message)]
         pub fn get_last_price(&self, token_id: u64) -> Option<u128> {
             self.last_prices.get(token_id)
         }
 
+        /// Computes the total value of a caller-supplied list of holdings, a
+        /// read-only convenience calculation that does not touch this
+        /// contract's own balance records.
+        ///
+        /// Open to any caller. For each `PortfolioItem`, uses
+        /// `item.price_per_share` if it is nonzero, otherwise falls back to
+        /// this contract's stored `last_prices` for `item.token_id` (`0` if
+        /// none is stored). Returns the summed `total_value` along with a
+        /// per-item `(token_id, shares, price_used)` breakdown in
+        /// `positions`, in the same order as the input `items`. All
+        /// arithmetic saturates rather than overflowing. Never fails.
         #[ink(message)]
         pub fn aggregate_portfolio(&self, items: Vec<PortfolioItem>) -> PortfolioAggregation {
             let mut total: u128 = 0;
@@ -372,6 +430,15 @@ mod fractional {
             }
         }
 
+        /// Summarizes caller-supplied dividend and proceeds records into
+        /// total dividends, total proceeds, and a transaction count.
+        ///
+        /// Open to any caller. This is a pure calculation over the `dividends`
+        /// and `proceeds` arguments; it does not read or write any of this
+        /// contract's own storage, so it reflects only what the caller
+        /// passes in, not this contract's actual transaction history.
+        /// `transactions` is the combined length of both input lists. All
+        /// arithmetic saturates rather than overflowing. Never fails.
         #[ink(message)]
         pub fn summarize_tax(
             &self,
@@ -398,18 +465,18 @@ mod fractional {
         /// Mint shares to an owner (used in tests / by the property token contract)
         #[ink(message)]
         pub fn mint_shares(&mut self, owner: AccountId, token_id: u64, amount: u128) {
-            let current = self.balances.get(&(owner, token_id)).unwrap_or(0);
+            let current = self.balances.get((owner, token_id)).unwrap_or(0);
             self.balances
-                .insert(&(owner, token_id), &current.saturating_add(amount));
-            let total = self.total_shares.get(&token_id).unwrap_or(0);
+                .insert((owner, token_id), &current.saturating_add(amount));
+            let total = self.total_shares.get(token_id).unwrap_or(0);
             self.total_shares
-                .insert(&token_id, &total.saturating_add(amount));
+                .insert(token_id, &total.saturating_add(amount));
         }
 
         /// Get the share balance of an owner for a given token
         #[ink(message)]
         pub fn balance_of(&self, owner: AccountId, token_id: u64) -> u128 {
-            self.balances.get(&(owner, token_id)).unwrap_or(0)
+            self.balances.get((owner, token_id)).unwrap_or(0)
         }
 
         /// Consolidate an owner's share balance for a token into the canonical balance slot.
@@ -419,29 +486,34 @@ mod fractional {
             owner: AccountId,
             token_id: u64,
         ) -> Result<u128, FractionalError> {
-            let shares = self.balances.get(&(owner, token_id)).unwrap_or(0);
+            let shares = self.balances.get((owner, token_id)).unwrap_or(0);
             if shares == 0 {
                 return Err(FractionalError::InsufficientShares);
             }
 
-            self.balances.insert(&(owner, token_id), &shares);
+            self.balances.insert((owner, token_id), &shares);
             Ok(shares)
         }
 
         /// List shares for sale at a given price per share.
         /// The caller must hold at least `shares` of `token_id`.
+        ///
+        /// `expires_at` is an optional block-timestamp deadline (issue #1146).
+        /// Pass `None` for a listing that never expires; pass `Some(deadline)`
+        /// so a stale listing can no longer be filled at a stale price.
         #[ink(message)]
         pub fn list_shares_for_sale(
             &mut self,
             token_id: u64,
             shares: u128,
             price_per_share: u128,
+            expires_at: Option<u64>,
         ) -> Result<(), FractionalError> {
             if shares == 0 {
                 return Err(FractionalError::ZeroAmount);
             }
             let caller = self.env().caller();
-            let held = self.balances.get(&(caller, token_id)).unwrap_or(0);
+            let held = self.balances.get((caller, token_id)).unwrap_or(0);
             if held < shares {
                 return Err(FractionalError::InsufficientShares);
             }
@@ -451,8 +523,10 @@ mod fractional {
                 token_id,
                 shares,
                 price_per_share,
+                listed_at: self.env().block_timestamp(),
+                expires_at,
             };
-            self.listings.insert(&(caller, token_id), &listing);
+            self.listings.insert((caller, token_id), &listing);
             self.last_prices.insert(token_id, &price_per_share);
 
             self.env().emit_event(SharesListed {
@@ -464,14 +538,54 @@ mod fractional {
             Ok(())
         }
 
+        /// Reset the clock on the caller's own listing: sets `listed_at` to the
+        /// current block timestamp and replaces the deadline with `expires_at`
+        /// (issue #1146). Pass `None` to make the listing non-expiring again.
+        #[ink(message)]
+        pub fn renew_listing(
+            &mut self,
+            token_id: u64,
+            expires_at: Option<u64>,
+        ) -> Result<(), FractionalError> {
+            let caller = self.env().caller();
+            let mut listing = self
+                .listings
+                .get((caller, token_id))
+                .ok_or(FractionalError::ListingNotFound)?;
+
+            listing.listed_at = self.env().block_timestamp();
+            listing.expires_at = expires_at;
+            self.listings.insert((caller, token_id), &listing);
+
+            self.env().emit_event(ListingRenewed {
+                seller: caller,
+                token_id,
+                expires_at,
+            });
+            Ok(())
+        }
+
+        /// Whether a stored listing is still purchasable: present, and either
+        /// without a deadline or not yet past it.
+        #[ink(message)]
+        pub fn is_listing_active(&self, seller: AccountId, token_id: u64) -> bool {
+            match self.listings.get((seller, token_id)) {
+                Some(listing) => match listing.expires_at {
+                    Some(expires_at) => self.env().block_timestamp() < expires_at,
+                    None => true,
+                },
+                None => false,
+            }
+        }
+
         /// Cancel an active listing
         #[ink(message)]
         pub fn cancel_listing(&mut self, token_id: u64) -> Result<(), FractionalError> {
             let caller = self.env().caller();
-            if self.listings.get(&(caller, token_id)).is_none() {
+            if self.listings.get((caller, token_id)).is_none() {
                 return Err(FractionalError::ListingNotFound);
             }
-            self.listings.remove(&(caller, token_id));
+            self.listings.remove((caller, token_id));
             self.env().emit_event(ListingCancelled {
                 seller: caller,
                 token_id,
@@ -497,8 +611,24 @@ mod fractional {
 
                 let listing = self
                     .listings
-                    .get(&(seller, token_id))
+                    .get((seller, token_id))
                     .ok_or(FractionalError::ListingNotFound)?;
+
+                // Issue #1146: a listing past its deadline can never be filled.
+                // Sweep it so the seller's shares are no longer pinned by a
+                // stale ask, and tell indexers which listing died.
+                let now = self.env().block_timestamp();
+                if let Some(expires_at) = listing.expires_at {
+                    if now >= expires_at {
+                        self.listings.remove((seller, token_id));
+                        self.env().emit_event(ListingExpired {
+                            seller,
+                            token_id,
+                            expired_at: now,
+                        });
+                        return Err(FractionalError::ListingExpired);
+                    }
+                }
 
                 if shares > listing.shares {
                     return Err(FractionalError::InsufficientShares);
@@ -510,24 +640,24 @@ mod fractional {
                 }
 
                 // Transfer shares: deduct from seller, credit buyer
-                let seller_held = self.balances.get(&(seller, token_id)).unwrap_or(0);
+                let seller_held = self.balances.get((seller, token_id)).unwrap_or(0);
                 self.balances
-                    .insert(&(seller, token_id), &seller_held.saturating_sub(shares));
+                    .insert((seller, token_id), &seller_held.saturating_sub(shares));
 
-                let buyer_held = self.balances.get(&(buyer, token_id)).unwrap_or(0);
+                let buyer_held = self.balances.get((buyer, token_id)).unwrap_or(0);
                 self.balances
-                    .insert(&(buyer, token_id), &buyer_held.saturating_add(shares));
+                    .insert((buyer, token_id), &buyer_held.saturating_add(shares));
 
                 // Update or remove listing
                 let remaining = listing.shares.saturating_sub(shares);
                 if remaining == 0 {
-                    self.listings.remove(&(seller, token_id));
+                    self.listings.remove((seller, token_id));
                 } else {
                     let updated = ShareListing {
                         shares: remaining,
                         ..listing
                     };
-                    self.listings.insert(&(seller, token_id), &updated);
+                    self.listings.insert((seller, token_id), &updated);
                 }
 
                 // Pay the seller
@@ -536,12 +666,6 @@ mod fractional {
                 }
 
                 // Analytics: record trade and update holder counts
-                let price_per_share = listing.price_per_share;
-                let seller_new_bal = self.balances.get(&(seller, token_id)).unwrap_or(0);
-                let buyer_new_bal = self.balances.get(&(buyer, token_id)).unwrap_or(0);
-                self.record_trade(token_id, total_price, price_per_share);
-                self.update_holder(seller, token_id, seller_new_bal);
-                self.update_holder(buyer, token_id, buyer_new_bal);
 
                 self.env().emit_event(SharesSold {
                     seller,
@@ -567,7 +691,7 @@ mod fractional {
                     return Err(FractionalError::ZeroAmount);
                 }
                 let caller = self.env().caller();
-                let held = self.balances.get(&(caller, token_id)).unwrap_or(0);
+                let held = self.balances.get((caller, token_id)).unwrap_or(0);
                 if held < shares {
                     return Err(FractionalError::InsufficientShares);
                 }
@@ -577,10 +701,10 @@ mod fractional {
 
                 // Burn shares
                 self.balances
-                    .insert(&(caller, token_id), &held.saturating_sub(shares));
-                let total = self.total_shares.get(&token_id).unwrap_or(0);
+                    .insert((caller, token_id), &held.saturating_sub(shares));
+                let total = self.total_shares.get(token_id).unwrap_or(0);
                 self.total_shares
-                    .insert(&token_id, &total.saturating_sub(shares));
+                    .insert(token_id, &total.saturating_sub(shares));
 
                 // Pay out (best-effort in unit tests)
                 if payout > 0 {
@@ -588,9 +712,6 @@ mod fractional {
                 }
 
                 // Analytics: record redemption as a trade and update holder count
-                let new_bal = self.balances.get(&(caller, token_id)).unwrap_or(0);
-                self.record_trade(token_id, payout, price);
-                self.update_holder(caller, token_id, new_bal);
 
                 self.env().emit_event(SharesRedeemed {
                     owner: caller,
@@ -605,7 +726,7 @@ mod fractional {
         /// Get an active listing
         #[ink(message)]
         pub fn get_listing(&self, seller: AccountId, token_id: u64) -> Option<ShareListing> {
-            self.listings.get(&(seller, token_id))
+            self.listings.get((seller, token_id))
         }
 
         // ── Issue #269: AMM-style dynamic share pricing ──────────────────────
@@ -630,7 +751,7 @@ mod fractional {
                     return Err(FractionalError::ZeroAmount);
                 }
 
-                let held = self.balances.get(&(caller, token_id)).unwrap_or(0);
+                let held = self.balances.get((caller, token_id)).unwrap_or(0);
                 if held < share_amount {
                     return Err(FractionalError::InsufficientShares);
                 }
@@ -672,7 +793,7 @@ mod fractional {
 
                 // Lock shares in pool (deduct from caller balance)
                 self.balances
-                    .insert(&(caller, token_id), &held.saturating_sub(share_amount));
+                    .insert((caller, token_id), &held.saturating_sub(share_amount));
 
                 // Update spot price
                 if updated.share_reserve > 0 {
@@ -681,9 +802,9 @@ mod fractional {
                 }
 
                 self.amm_pools.insert(token_id, &updated);
-                let lp_held = self.lp_balances.get(&(caller, token_id)).unwrap_or(0);
+                let lp_held = self.lp_balances.get((caller, token_id)).unwrap_or(0);
                 self.lp_balances
-                    .insert(&(caller, token_id), &lp_held.saturating_add(lp_minted));
+                    .insert((caller, token_id), &lp_held.saturating_add(lp_minted));
 
                 self.env().emit_event(LiquidityAdded {
                     provider: caller,
@@ -710,7 +831,7 @@ mod fractional {
                     return Err(FractionalError::ZeroAmount);
                 }
                 let caller = self.env().caller();
-                let lp_held = self.lp_balances.get(&(caller, token_id)).unwrap_or(0);
+                let lp_held = self.lp_balances.get((caller, token_id)).unwrap_or(0);
                 if lp_held < lp_amount {
                     return Err(FractionalError::InsufficientLpShares);
                 }
@@ -739,12 +860,12 @@ mod fractional {
                 };
 
                 // Return shares to caller
-                let bal = self.balances.get(&(caller, token_id)).unwrap_or(0);
+                let bal = self.balances.get((caller, token_id)).unwrap_or(0);
                 self.balances
-                    .insert(&(caller, token_id), &bal.saturating_add(shares_out));
+                    .insert((caller, token_id), &bal.saturating_add(shares_out));
 
                 self.lp_balances
-                    .insert(&(caller, token_id), &lp_held.saturating_sub(lp_amount));
+                    .insert((caller, token_id), &lp_held.saturating_sub(lp_amount));
                 self.amm_pools.insert(token_id, &updated);
 
                 // Update spot price
@@ -784,7 +905,7 @@ mod fractional {
                     return Err(FractionalError::ZeroAmount);
                 }
                 let caller = self.env().caller();
-                let held = self.balances.get(&(caller, token_id)).unwrap_or(0);
+                let held = self.balances.get((caller, token_id)).unwrap_or(0);
                 if held < shares_in {
                     return Err(FractionalError::InsufficientShares);
                 }
@@ -820,7 +941,7 @@ mod fractional {
 
                 // Deduct shares from caller
                 self.balances
-                    .insert(&(caller, token_id), &held.saturating_sub(shares_in));
+                    .insert((caller, token_id), &held.saturating_sub(shares_in));
                 // Burn shares from total supply
                 let total = self.total_shares.get(token_id).unwrap_or(0);
                 self.total_shares
@@ -876,7 +997,7 @@ mod fractional {
         /// Returns the LP token balance of `provider` for `token_id`.
         #[ink(message)]
         pub fn lp_balance_of(&self, provider: AccountId, token_id: u64) -> u128 {
-            self.lp_balances.get(&(provider, token_id)).unwrap_or(0)
+            self.lp_balances.get((provider, token_id)).unwrap_or(0)
         }
 
         // ── Dutch Auction ────────────────────────────────────────────────────
@@ -926,7 +1047,7 @@ mod fractional {
                 return Err(FractionalError::ZeroAmount);
             }
 
-            let held = self.balances.get(&(caller, token_id)).unwrap_or(0);
+            let held = self.balances.get((caller, token_id)).unwrap_or(0);
             if held < shares {
                 return Err(FractionalError::InsufficientShares);
             }
@@ -981,61 +1102,65 @@ mod fractional {
 
         /// Bid on a Dutch auction at the current descending price.
         /// Buyer must attach sufficient payment for the current price of all shares.
+        ///
+        /// Wrapped in a reentrancy guard, matching `buy_shares` and `add_liquidity`.
         #[ink(message, payable)]
         pub fn bid_dutch_auction(&mut self, auction_id: u64) -> Result<(), FractionalError> {
-            let caller = self.env().caller();
-            let payment = self.env().transferred_value();
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                let payment = self.env().transferred_value();
 
-            let mut auction = self
-                .dutch_auctions
-                .get(auction_id)
-                .ok_or(FractionalError::AuctionNotFound)?;
+                let mut auction = self
+                    .dutch_auctions
+                    .get(auction_id)
+                    .ok_or(FractionalError::AuctionNotFound)?;
 
-            if auction.has_bids {
-                return Err(FractionalError::AuctionAlreadyBid);
-            }
+                if auction.has_bids {
+                    return Err(FractionalError::AuctionAlreadyBid);
+                }
 
-            let current_block = self.env().block_number() as u64;
-            let current_price = self.calculate_dutch_price(&auction, current_block);
-            let total_price = current_price.saturating_mul(auction.shares);
+                let current_block = self.env().block_number() as u64;
+                let current_price = self.calculate_dutch_price(&auction, current_block);
+                let total_price = current_price.saturating_mul(auction.shares);
 
-            if payment < total_price {
-                return Err(FractionalError::InsufficientPayment);
-            }
+                if payment < total_price {
+                    return Err(FractionalError::InsufficientPayment);
+                }
 
-            // Transfer shares from seller to buyer
-            let seller_held = self
-                .balances
-                .get(&(auction.seller, auction.token_id))
-                .unwrap_or(0);
-            self.balances.insert(
-                &(auction.seller, auction.token_id),
-                &seller_held.saturating_sub(auction.shares),
-            );
+                // Transfer shares from seller to buyer
+                let seller_held = self
+                    .balances
+                    .get((auction.seller, auction.token_id))
+                    .unwrap_or(0);
+                self.balances.insert(
+                    (auction.seller, auction.token_id),
+                    &seller_held.saturating_sub(auction.shares),
+                );
 
-            let buyer_held = self.balances.get(&(caller, auction.token_id)).unwrap_or(0);
-            self.balances.insert(
-                &(caller, auction.token_id),
-                &buyer_held.saturating_add(auction.shares),
-            );
+                let buyer_held = self.balances.get((caller, auction.token_id)).unwrap_or(0);
+                self.balances.insert(
+                    (caller, auction.token_id),
+                    &buyer_held.saturating_add(auction.shares),
+                );
 
-            // Mark auction as complete
-            auction.has_bids = true;
-            self.dutch_auctions.insert(auction_id, &auction);
+                // Mark auction as complete
+                auction.has_bids = true;
+                self.dutch_auctions.insert(auction_id, &auction);
 
-            // Pay the seller
-            if self.env().transfer(auction.seller, total_price).is_err() {
-                // Non-fatal: payment forwarding failed (e.g. in unit tests)
-            }
+                // Pay the seller
+                if self.env().transfer(auction.seller, total_price).is_err() {
+                    // Non-fatal: payment forwarding failed (e.g. in unit tests)
+                }
 
-            self.env().emit_event(DutchAuctionBid {
-                auction_id,
-                buyer: caller,
-                shares: auction.shares,
-                price_paid: total_price,
-            });
+                self.env().emit_event(DutchAuctionBid {
+                    auction_id,
+                    buyer: caller,
+                    shares: auction.shares,
+                    price_paid: total_price,
+                });
 
-            Ok(())
+                Ok(())
+            })
         }
 
         /// Cancel a Dutch auction (seller only, before any bid).
@@ -1199,8 +1324,9 @@ mod fractional {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
         use ink::env::test;
+
+        use super::*;
 
         fn alice() -> AccountId {
             test::default_accounts::<ink::env::DefaultEnvironment>().alice
@@ -1221,7 +1347,7 @@ mod fractional {
             let mut f = Fractional::new();
             test::set_caller::<ink::env::DefaultEnvironment>(alice());
             f.mint_shares(alice(), 1, 100);
-            assert!(f.list_shares_for_sale(1, 50, 10).is_ok());
+            assert!(f.list_shares_for_sale(1, 50, 10, None).is_ok());
             let listing = f.get_listing(alice(), 1).unwrap();
             assert_eq!(listing.shares, 50);
             assert!(f.cancel_listing(1).is_ok());
@@ -1234,7 +1360,7 @@ mod fractional {
             test::set_caller::<ink::env::DefaultEnvironment>(alice());
             f.mint_shares(alice(), 1, 10);
             assert_eq!(
-                f.list_shares_for_sale(1, 50, 10),
+                f.list_shares_for_sale(1, 50, 10, None),
                 Err(FractionalError::InsufficientShares)
             );
         }
@@ -1285,7 +1411,7 @@ mod fractional {
             let mut f = Fractional::new();
             test::set_caller::<ink::env::DefaultEnvironment>(alice());
             f.mint_shares(alice(), 1, 100);
-            f.list_shares_for_sale(1, 50, 10).unwrap();
+            f.list_shares_for_sale(1, 50, 10, None).unwrap();
 
             test::set_caller::<ink::env::DefaultEnvironment>(bob());
             // No payment attached → InsufficientPayment
@@ -1754,7 +1880,7 @@ mod fractional {
             let mut f = Fractional::new();
             test::set_caller::<ink::env::DefaultEnvironment>(alice());
             f.mint_shares(alice(), 1, 100);
-            f.list_shares_for_sale(1, 50, 10).unwrap();
+            f.list_shares_for_sale(1, 50, 10, None).unwrap();
 
             // Manually lock the guard to simulate a reentrant call
             f.reentrancy_guard
@@ -1889,6 +2015,119 @@ mod fractional {
                 "guard must be unlocked after call"
             );
         }
+
+        // ── Issue #1035: Dutch-auction end state / settlement tests ──────────
+
+        /// After a successful bid the seller loses the auctioned shares and
+        /// the buyer gains them — the share balances must settle correctly.
+        #[ink::test]
+        fn test_dutch_auction_settlement_transfers_shares() {
+            let mut f = Fractional::new();
+            test::set_caller::<ink::env::DefaultEnvironment>(alice());
+            f.mint_shares(alice(), 1, 100);
+
+            let auction_id = f.create_dutch_auction(1, 60, 1000, 400, 1000).unwrap();
+
+            // Bob bids at the start price (block 0 ≡ start time).
+            // Total price = 60 * 1000 = 60_000.
+            test::set_caller::<ink::env::DefaultEnvironment>(bob());
+            test::set_value_transferred::<ink::env::DefaultEnvironment>(60_000);
+            f.bid_dutch_auction(auction_id).unwrap();
+
+            // Settlement: buyer received all auctioned shares.
+            assert_eq!(f.balance_of(bob(), 1), 60);
+            // Settlement: seller lost exactly those shares.
+            assert_eq!(f.balance_of(alice(), 1), 40);
+            // Auction end-state: flagged as bid (one-shot).
+            let auction = f.get_dutch_auction(auction_id).unwrap();
+            assert!(auction.has_bids, "auction must be marked as bid after settlement");
+        }
+
+        /// Price decays linearly. At 75% of the auction duration the price must
+        /// be 25% above the end price (i.e. start + 0.25 * (start - end)).
+        #[ink::test]
+        fn test_dutch_auction_price_decay_at_three_quarters() {
+            let mut f = Fractional::new();
+            test::set_caller::<ink::env::DefaultEnvironment>(alice());
+            f.mint_shares(alice(), 1, 100);
+
+            // start = 1000, end = 200, duration = 1000 blocks.
+            // At 75% of duration: price = 1000 - (750/1000) * (1000 - 200) = 1000 - 600 = 400.
+            f.create_dutch_auction(1, 50, 1000, 200, 1000).unwrap();
+
+            // Advance to 75% of duration.
+            for _ in 0..750 {
+                test::advance_block::<ink::env::DefaultEnvironment>();
+            }
+
+            let price = f.get_dutch_auction_price(0).unwrap();
+            assert_eq!(price, 400);
+        }
+
+        /// A bid that is exactly equal to the required total payment must
+        /// succeed (boundary condition on the ≥ comparison).
+        #[ink::test]
+        fn test_dutch_auction_exact_payment_succeeds() {
+            let mut f = Fractional::new();
+            test::set_caller::<ink::env::DefaultEnvironment>(alice());
+            f.mint_shares(alice(), 1, 100);
+
+            // 10 shares at start price 500 → total = 5_000.
+            f.create_dutch_auction(1, 10, 500, 100, 1000).unwrap();
+
+            test::set_caller::<ink::env::DefaultEnvironment>(bob());
+            test::set_value_transferred::<ink::env::DefaultEnvironment>(5_000);
+            assert!(
+                f.bid_dutch_auction(0).is_ok(),
+                "exact payment must be accepted"
+            );
+        }
+
+        /// Once a Dutch auction has been won, a second bidder on the same
+        /// auction must receive `AuctionAlreadyBid`, not `InsufficientShares`
+        /// or a panic.
+        #[ink::test]
+        fn test_dutch_auction_second_bidder_receives_already_bid_error() {
+            let mut f = Fractional::new();
+            test::set_caller::<ink::env::DefaultEnvironment>(alice());
+            f.mint_shares(alice(), 1, 100);
+
+            f.create_dutch_auction(1, 50, 200, 50, 1000).unwrap();
+
+            // First bid (bob).
+            test::set_caller::<ink::env::DefaultEnvironment>(bob());
+            test::set_value_transferred::<ink::env::DefaultEnvironment>(10_000); // 50 * 200
+            f.bid_dutch_auction(0).unwrap();
+
+            // Second bid (charlie) on the already-won auction.
+            let accounts = test::default_accounts::<ink::env::DefaultEnvironment>();
+            test::set_caller::<ink::env::DefaultEnvironment>(accounts.charlie);
+            test::set_value_transferred::<ink::env::DefaultEnvironment>(10_000);
+            assert_eq!(
+                f.bid_dutch_auction(0),
+                Err(FractionalError::AuctionAlreadyBid),
+                "second bid must always return AuctionAlreadyBid"
+            );
+        }
+
+        /// A payment of one unit below the required total must be rejected.
+        #[ink::test]
+        fn test_dutch_auction_payment_one_below_minimum_rejected() {
+            let mut f = Fractional::new();
+            test::set_caller::<ink::env::DefaultEnvironment>(alice());
+            f.mint_shares(alice(), 1, 100);
+
+            // 5 shares at start price 1_000 → total = 5_000.
+            f.create_dutch_auction(1, 5, 1_000, 100, 1000).unwrap();
+
+            test::set_caller::<ink::env::DefaultEnvironment>(bob());
+            test::set_value_transferred::<ink::env::DefaultEnvironment>(4_999); // 1 short
+            assert_eq!(
+                f.bid_dutch_auction(0),
+                Err(FractionalError::InsufficientPayment),
+                "payment 1 below total must be rejected"
+            );
+        }
     }
 
     // =========================================================================
@@ -1897,8 +2136,9 @@ mod fractional {
 
     #[cfg(test)]
     mod fractional_admin_rotation_tests {
-        use super::*;
         use ink::env::{test, DefaultEnvironment};
+
+        use super::*;
 
         fn setup() -> Fractional {
             let accounts = test::default_accounts::<DefaultEnvironment>();

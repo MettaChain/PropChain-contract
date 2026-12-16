@@ -10,8 +10,8 @@
 //! - [`ContractError::error_i18n_key()`]: default method returning a localization key
 
 use core::fmt;
-use scale::{Decode, Encode};
 
+use scale::{Decode, Encode};
 #[cfg(feature = "std")]
 use scale_info::TypeInfo;
 
@@ -309,6 +309,9 @@ pub mod escrow_codes {
     pub const APPROVAL_REQUEST_ALREADY_EXECUTED: u32 = 2017;
     pub const APPROVAL_REQUEST_CANCELLED: u32 = 2018;
     pub const LARGE_TRANSFER_APPROVAL_REQUIRED: u32 = 2019;
+    // Fee-related error codes
+    pub const FEE_RATE_TOO_HIGH: u32 = 2020;
+    pub const INVALID_FEE_AMOUNT: u32 = 2021;
 }
 
 /// Bridge error codes (3000-3999)
@@ -331,6 +334,9 @@ pub mod bridge_codes {
     pub const BRIDGE_INVALID_STATUS_TRANSITION: u32 = 3016;
     pub const BRIDGE_OPERATION_PAUSED: u32 = 3017;
     pub const BRIDGE_NOT_GUARDIAN: u32 = 3018;
+    pub const BRIDGE_TRAVEL_RULE_DATA_REQUIRED: u32 = 3019;
+    pub const BRIDGE_TRAVEL_RULE_DATA_ALREADY_SUBMITTED: u32 = 3020;
+    pub const BRIDGE_TRANSFER_FAILED: u32 = 3021;
 }
 
 /// Oracle error codes (4000-4999)
@@ -359,6 +365,11 @@ pub mod fee_codes {
     pub const FEE_ALREADY_SETTLED: u32 = 5006;
     pub const FEE_INVALID_CONFIG: u32 = 5007;
     pub const FEE_INVALID_PROPERTY: u32 = 5008;
+    pub const FEE_ARITHMETIC_ERROR: u32 = 5009;
+    pub const FEE_BID_DEADLINE_NOT_REACHED: u32 = 5010;
+    pub const FEE_SELF_BID_NOT_ALLOWED: u32 = 5011;
+    pub const FEE_INSUFFICIENT_VALUE: u32 = 5012;
+    pub const FEE_TRANSFER_FAILED: u32 = 5013;
 }
 
 /// Compliance error codes (6000-6999)
@@ -376,7 +387,8 @@ pub mod compliance_codes {
     pub const COMPLIANCE_JURISDICTION_NOT_SUPPORTED: u32 = 6011;
     pub const COMPLIANCE_INVALID_DOCUMENT_TYPE: u32 = 6012;
     pub const COMPLIANCE_DATA_RETENTION_EXPIRED: u32 = 6013;
-    pub const REENTRANT_CALL: u32 = 6014;
+    pub const COMPLIANCE_SANCTIONS_CHECK_FAILED: u32 = 6014;
+    pub const REENTRANT_CALL: u32 = 6015;
 }
 
 /// DEX error codes (7000-7999)
@@ -419,6 +431,26 @@ pub mod governance_codes {
     pub const GOVERNANCE_MAX_PROPOSALS: u32 = 8011;
     pub const GOVERNANCE_NOT_A_SIGNER: u32 = 8012;
     pub const GOVERNANCE_PROPOSAL_EXPIRED: u32 = 8013;
+    /// Signer roster changes are blocked while proposals are actively voting.
+    pub const GOVERNANCE_SIGNER_CHANGES_LOCKED: u32 = 8014;
+    /// Signer roster is at its configured maximum (Issue #1124).
+    pub const GOVERNANCE_MAX_SIGNERS: u32 = 8018;
+    /// A delegator cannot vote directly while their delegation is active (Issue #1123).
+    pub const GOVERNANCE_STILL_DELEGATED: u32 = 8019;
+    /// Self-delegation is not allowed (Issue #1123).
+    pub const GOVERNANCE_INVALID_DELEGATION_TARGET: u32 = 8022;
+    /// The admin rotation target is invalid (same as admin or zero address) (Issue #1126).
+    pub const GOVERNANCE_INVALID_ROTATION_TARGET: u32 = 8020;
+    /// Treasury disbursement exceeds the spend limit (Issue #1122).
+    pub const GOVERNANCE_EXCEEDS_SPEND_LIMIT: u32 = 8015;
+    /// Treasury does not hold enough funds for the disbursement (Issue #1122).
+    pub const GOVERNANCE_INSUFFICIENT_TREASURY_FUNDS: u32 = 8016;
+    /// The disbursement amount is invalid (Issue #1122).
+    pub const GOVERNANCE_INVALID_AMOUNT: u32 = 8017;
+    // 8018-8020 reserved for governance delegation/rotation workstream
+    // (delegation, signer cap, rotation-target errors).
+    /// Native transfer for a treasury disbursement failed (Issue #1122).
+    pub const GOVERNANCE_TRANSFER_FAILED: u32 = 8021;
 }
 
 /// Staking error codes (9000-9999)
@@ -451,6 +483,7 @@ pub mod monitoring_codes {
     pub const MONITORING_INVALID_THRESHOLD: u32 = 10003;
     pub const MONITORING_SUBSCRIBER_LIMIT_REACHED: u32 = 10004;
     pub const MONITORING_SUBSCRIBER_NOT_FOUND: u32 = 10005;
+    pub const MONITORING_HEALTH_CHECK_FAILED: u32 = 10006;
 }
 
 /// EventBus error codes (11000-11999)
@@ -463,6 +496,152 @@ pub mod event_bus_codes {
     pub const EVENT_BUS_SUBSCRIBER_CALL_FAILED: u32 = 11006;
     pub const EVENT_BUS_REENTRANT_CALL: u32 = 11007;
 }
+
+/// Lending error codes (12000-12999)
+pub mod lending_codes {
+    pub const LENDING_UNAUTHORIZED: u32 = 12001;
+    pub const LENDING_PROPERTY_NOT_FOUND: u32 = 12002;
+    pub const LENDING_INSUFFICIENT_COLLATERAL: u32 = 12003;
+    pub const LENDING_LOAN_NOT_FOUND: u32 = 12004;
+    pub const LENDING_LOAN_NOT_ACTIVE: u32 = 12005;
+    pub const LENDING_POOL_NOT_FOUND: u32 = 12006;
+    pub const LENDING_INSUFFICIENT_LIQUIDITY: u32 = 12007;
+    pub const LENDING_POSITION_NOT_FOUND: u32 = 12008;
+    pub const LENDING_LIQUIDATION_THRESHOLD_NOT_MET: u32 = 12009;
+    pub const LENDING_INVALID_PARAMETERS: u32 = 12010;
+    pub const LENDING_PROPOSAL_NOT_FOUND: u32 = 12011;
+    pub const LENDING_RESTRUCTURING_NOT_FOUND: u32 = 12012;
+    pub const LENDING_INSUFFICIENT_VOTES: u32 = 12013;
+    pub const LENDING_SERVICER_NOT_FOUND: u32 = 12014;
+    pub const LENDING_PAYMENT_SCHEDULE_NOT_FOUND: u32 = 12015;
+    pub const LENDING_REENTRANT_CALL: u32 = 12016;
+    pub const LENDING_KEY_ROTATION_COOLDOWN: u32 = 12017;
+    pub const LENDING_KEY_ROTATION_EXPIRED: u32 = 12018;
+    pub const LENDING_NO_PENDING_ROTATION: u32 = 12019;
+    pub const LENDING_ROTATION_UNAUTHORIZED: u32 = 12020;
+    pub const LENDING_REQUEST_EXPIRED: u32 = 12021;
+}
+
+/// Insurance error codes (14000-14999)
+pub mod insurance_codes {
+    pub const INSURANCE_UNAUTHORIZED: u32 = 14001;
+    pub const INSURANCE_POLICY_NOT_FOUND: u32 = 14002;
+    pub const INSURANCE_CLAIM_NOT_FOUND: u32 = 14003;
+    pub const INSURANCE_POOL_NOT_FOUND: u32 = 14004;
+    pub const INSURANCE_POLICY_ALREADY_ACTIVE: u32 = 14005;
+    pub const INSURANCE_POLICY_EXPIRED: u32 = 14006;
+    pub const INSURANCE_POLICY_INACTIVE: u32 = 14007;
+    pub const INSURANCE_INSUFFICIENT_PREMIUM: u32 = 14008;
+    pub const INSURANCE_INSUFFICIENT_POOL_FUNDS: u32 = 14009;
+    pub const INSURANCE_CLAIM_ALREADY_PROCESSED: u32 = 14010;
+    pub const INSURANCE_CLAIM_EXCEEDS_COVERAGE: u32 = 14011;
+    pub const INSURANCE_INVALID_PARAMETERS: u32 = 14012;
+    pub const INSURANCE_ORACLE_VERIFICATION_FAILED: u32 = 14013;
+    pub const INSURANCE_REINSURANCE_CAPACITY_EXCEEDED: u32 = 14014;
+    pub const INSURANCE_TOKEN_NOT_FOUND: u32 = 14015;
+    pub const INSURANCE_TRANSFER_FAILED: u32 = 14016;
+    pub const INSURANCE_COOLDOWN_PERIOD_ACTIVE: u32 = 14017;
+    pub const INSURANCE_PROPERTY_NOT_INSURABLE: u32 = 14018;
+    pub const INSURANCE_DUPLICATE_CLAIM: u32 = 14019;
+    pub const INSURANCE_REENTRANT_CALL: u32 = 14020;
+    pub const INSURANCE_RISK_ASSESSMENT_NOT_FOUND: u32 = 14021;
+    pub const INSURANCE_RISK_ASSESSMENT_EXPIRED: u32 = 14022;
+    pub const INSURANCE_INVALID_RISK_FACTORS: u32 = 14023;
+    pub const INSURANCE_RISK_MODEL_GENERATION_FAILED: u32 = 14024;
+    pub const INSURANCE_FRAUD_ASSESSMENT_NOT_FOUND: u32 = 14025;
+    pub const INSURANCE_HIGH_FRAUD_RISK: u32 = 14026;
+    pub const INSURANCE_FRAUD_PATTERN_NOT_FOUND: u32 = 14027;
+    pub const INSURANCE_INVALID_FRAUD_INDICATOR: u32 = 14028;
+    pub const INSURANCE_REINSURANCE_AGREEMENT_NOT_FOUND: u32 = 14029;
+    pub const INSURANCE_REINSURANCE_AGREEMENT_EXPIRED: u32 = 14030;
+    pub const INSURANCE_REINSURANCE_AGREEMENT_INACTIVE: u32 = 14031;
+    pub const INSURANCE_TRIGGER_NOT_FOUND: u32 = 14032;
+    pub const INSURANCE_TRIGGER_INACTIVE: u32 = 14033;
+    pub const INSURANCE_TRIGGER_ALREADY_FIRED: u32 = 14034;
+    pub const INSURANCE_TRIGGER_CONDITION_NOT_MET: u32 = 14035;
+    pub const INSURANCE_INVALID_PAYOUT_MODE: u32 = 14036;
+    pub const INSURANCE_PARAMETRIC_POLICY_NOT_FOUND: u32 = 14037;
+    pub const INSURANCE_PARAMETRIC_POLICY_INACTIVE: u32 = 14038;
+    pub const INSURANCE_PARAMETRIC_POLICY_ALREADY_TRIGGERED: u32 = 14039;
+    pub const INSURANCE_CIRCUIT_BREAKER_ACTIVE: u32 = 14040;
+    pub const INSURANCE_SINGLE_PAYOUT_LIMIT_EXCEEDED: u32 = 14041;
+    pub const INSURANCE_DAILY_PAYOUT_LIMIT_EXCEEDED: u32 = 14042;
+    pub const INSURANCE_KEY_ROTATION_COOLDOWN: u32 = 14043;
+    pub const INSURANCE_KEY_ROTATION_EXPIRED: u32 = 14044;
+    pub const INSURANCE_NO_PENDING_ROTATION: u32 = 14045;
+    pub const INSURANCE_ROTATION_UNAUTHORIZED: u32 = 14046;
+    pub const INSURANCE_REQUEST_EXPIRED: u32 = 14047;
+}
+
+// =============================================================================
+// ErrorExt Macro
+// =============================================================================
+
+/// Implements `ContractError` and `core::fmt::Display` for a fieldless error
+/// enum with minimal boilerplate.
+///
+/// The macro generates:
+/// - `impl $crate::errors::ContractError for $ty` with `error_code()`,
+///   `error_description()`, and `error_category()`
+/// - `impl core::fmt::Display for $ty` delegating to `ContractError::error_description()`
+///
+/// # Usage
+///
+/// ```ignore
+/// use propchain_traits::errors::{error_ext, ContractError, ErrorCategory};
+/// use propchain_traits::errors::lending_codes;
+///
+/// #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
+/// pub enum MyError {
+///     Unauthorized,
+///     NotFound,
+/// }
+///
+/// error_ext! {
+///     MyError,
+///     ErrorCategory::Common,
+///     [
+///         (Unauthorized, lending_codes::LENDING_UNAUTHORIZED, "Caller does not have permission"),
+///         (NotFound, lending_codes::LENDING_PROPERTY_NOT_FOUND, "Resource not found"),
+///     ]
+/// }
+/// ```
+#[macro_export]
+macro_rules! error_ext {
+    (
+        $ty:ty,
+        $category:expr,
+        [
+            $(($variant:ident, $code:expr, $desc:expr)),+ $(,)?
+        ]
+    ) => {
+        impl $crate::errors::ContractError for $ty {
+            fn error_code(&self) -> u32 {
+                match self {
+                    $( Self::$variant => $code, )+
+                }
+            }
+
+            fn error_description(&self) -> &'static str {
+                match self {
+                    $( Self::$variant => $desc, )+
+                }
+            }
+
+            fn error_category(&self) -> $crate::errors::ErrorCategory {
+                $category
+            }
+        }
+
+        impl ::core::fmt::Display for $ty {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.write_str(<$ty as $crate::errors::ContractError>::error_description(self))
+            }
+        }
+    };
+}
+
+pub use error_ext;
 
 #[cfg(test)]
 mod tests {
@@ -508,6 +687,7 @@ mod tests {
             compliance_codes::COMPLIANCE_JURISDICTION_NOT_SUPPORTED,
             compliance_codes::COMPLIANCE_INVALID_DOCUMENT_TYPE,
             compliance_codes::COMPLIANCE_DATA_RETENTION_EXPIRED,
+            compliance_codes::COMPLIANCE_SANCTIONS_CHECK_FAILED,
             compliance_codes::REENTRANT_CALL,
         ];
         let len = codes.len();

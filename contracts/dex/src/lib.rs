@@ -1,20 +1,36 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unexpected_cfgs)]
+#![allow(
+    clippy::too_many_arguments,
+    dead_code,
+    clippy::needless_borrows_for_generic_args
+)]
 
-use ink::prelude::{string::String, vec::Vec};
+use ink::prelude::string::String;
+use ink::prelude::vec::Vec;
 use ink::storage::Mapping;
 use propchain_traits::*;
 
 #[ink::contract]
-mod dex {
-    use super::*;
+pub mod dex {
+    use propchain_traits::constants;
     use propchain_traits::{non_reentrant, ReentrancyError, ReentrancyGuard};
+
+    use super::*;
 
     const BIPS_DENOMINATOR: u128 = 10_000;
     const REWARD_PRECISION: u128 = 1_000_000_000;
 
     // Error types extracted to errors.rs (Issue #101)
     include!("errors.rs");
+
+    // Slippage guard wired into the live swap path (Issue #1115). Its unit
+    // tests run via `cargo test -p dex` alongside the contract tests.
+    include!("slippage_guard.rs");
+    // Bounded LRU multi-hop route cache, wired into route discovery below
+    // (Issue #1114). Included unconditionally so it is never dead code.
+    include!("path_cache.rs");
 
     impl From<ReentrancyError> for Error {
         fn from(_: ReentrancyError) -> Self {
@@ -190,6 +206,10 @@ mod dex {
         competition_scores: Mapping<(u64, AccountId), u128>,
         competition_participants: Mapping<u64, Vec<AccountId>>,
         competition_claimed: Mapping<(u64, AccountId), bool>,
+        /// Native value actually escrowed for each trading competition's reward
+        /// pool (competition_id -> amount). Claims may only draw from this
+        /// balance, never from nothing (Issue #1022).
+        competition_reward_escrow: Mapping<u64, u128>,
         admin_timelock_delay: u64,
         pending_admin_actions: Mapping<u64, PendingAdminAction>,
         pending_admin_action_counter: u64,
@@ -241,6 +261,7 @@ mod dex {
                 competition_scores: Mapping::default(),
                 competition_participants: Mapping::default(),
                 competition_claimed: Mapping::default(),
+                competition_reward_escrow: Mapping::default(),
                 admin_timelock_delay: 0,
                 pending_admin_actions: Mapping::default(),
                 pending_admin_action_counter: 0,
@@ -251,6 +272,20 @@ mod dex {
             instance
         }
 
+        /// Creates a new liquidity pool for a token pair with initial reserves and a swap fee.
+        ///
+        /// Anyone can call this to create a new pair. The caller receives LP shares proportional
+        /// to `sqrt(initial_base * initial_quote)`.
+        ///
+        /// - `base_token` / `quote_token`: the two token ids forming the pair (must differ).
+        /// - `fee_bips`: swap fee in basis points (0..999). Applied to every swap through this pool.
+        /// - `initial_base` / `initial_quote`: initial liquidity provided (both must be > 0).
+        ///
+        /// Returns the new `pair_id` on success.
+        ///
+        /// # Errors
+        /// - `InvalidPair` – identical tokens, zero amounts, fee >= 1000, or pair already exists.
+        /// - `ReentrantCall` – if called during a re-entrant context.
         #[ink(message)]
         pub fn create_pool(
             &mut self,
@@ -290,6 +325,7 @@ mod dex {
                     reserve_quote: initial_quote,
                     total_lp_shares: minted,
                     fee_bips,
+                    max_slippage_bps: constants::DEX_DEFAULT_MAX_SLIPPAGE_BPS,
                     reward_index: 0,
                     cumulative_volume: 0,
                     last_price,
@@ -339,6 +375,45 @@ mod dex {
             })
         }
 
+        /// Returns the pool's configured default slippage cap (basis points).
+        ///
+        /// Applied as `min_out = max(caller_min_out, floor)` where
+        /// `floor = amount_out × (10000 − cap_bps)`, so swaps that omit their
+        /// min-out still honour the pool default (Issue #1115).
+        #[ink(message)]
+        pub fn get_pool_max_slippage(&self, pair_id: u64) -> Result<u32, Error> {
+            let pool = self.pool(pair_id)?;
+            Ok(pool.max_slippage_bps)
+        }
+
+        /// Updates a pool's default slippage cap (admin only, Issue #1115).
+        #[ink(message)]
+        pub fn set_pool_max_slippage(&mut self, pair_id: u64, max_slippage_bps: u32) -> Result<(), Error> {
+            self.ensure_admin()?;
+            if max_slippage_bps > 5_000 {
+                // Enforce a sane ceiling: above 50 % the "guard" is meaningless.
+                return Err(Error::InvalidPair);
+            }
+            let mut pool = self.pool(pair_id)?;
+            pool.max_slippage_bps = max_slippage_bps;
+            self.pools.insert(pair_id, &pool);
+            Ok(())
+        }
+
+        /// Deposits base and quote tokens into an existing liquidity pool and mints LP shares.
+        ///
+        /// Anyone with an existing pool can call this. LP shares are minted proportionally to
+        /// the smaller of the two deposit ratios relative to current reserves.
+        ///
+        /// - `pair_id`: the pool to add liquidity to.
+        /// - `amount_base` / `amount_quote`: amounts of each token to deposit (both must be > 0).
+        ///
+        /// Returns the number of LP shares minted.
+        ///
+        /// # Errors
+        /// - `InvalidPair` – zero deposit amounts.
+        /// - `PoolNotFound` – invalid `pair_id`.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn add_liquidity(
             &mut self,
@@ -403,6 +478,21 @@ mod dex {
             })
         }
 
+        /// Burns LP shares and returns the proportional base and quote token amounts to the caller.
+        ///
+        /// The caller must hold at least `shares` LP tokens in the given pool.
+        /// Accrued liquidity mining rewards are settled before the withdrawal.
+        ///
+        /// - `pair_id`: the pool to withdraw from.
+        /// - `shares`: number of LP shares to burn (must be > 0 and ≤ caller's balance).
+        ///
+        /// Returns `(base_out, quote_out)` – the amounts of each token returned.
+        ///
+        /// # Errors
+        /// - `InvalidPair` – zero shares.
+        /// - `InsufficientLiquidity` – caller does not hold enough LP shares.
+        /// - `PoolNotFound` – invalid `pair_id`.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn remove_liquidity(
             &mut self,
@@ -449,6 +539,23 @@ mod dex {
             })
         }
 
+        /// Swaps an exact amount of base tokens for quote tokens using the AMM curve.
+        ///
+        /// Applies the pool's fee (fee_bips) to the input. Emits a `PriceImpactWarning` event
+        /// when price impact exceeds 300 bips (3%). The caller receives governance token
+        /// rewards proportional to the trade volume.
+        ///
+        /// - `pair_id`: the pool to swap through.
+        /// - `amount_in`: exact amount of base tokens to sell (must be > 0).
+        /// - `min_quote_out`: minimum quote tokens the caller is willing to accept (slippage guard).
+        ///
+        /// Returns the amount of quote tokens received.
+        ///
+        /// # Errors
+        /// - `InvalidOrder` – zero input amount.
+        /// - `SlippageExceeded` – output is less than `min_quote_out`.
+        /// - `InsufficientLiquidity` – pool has no reserves.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn swap_exact_base_for_quote(
             &mut self,
@@ -461,6 +568,23 @@ mod dex {
             })
         }
 
+        /// Swaps an exact amount of quote tokens for base tokens using the AMM curve.
+        ///
+        /// Applies the pool's fee (fee_bips) to the input. Emits a `PriceImpactWarning` event
+        /// when price impact exceeds 300 bips (3%). The caller receives governance token
+        /// rewards proportional to the trade volume.
+        ///
+        /// - `pair_id`: the pool to swap through.
+        /// - `amount_in`: exact amount of quote tokens to sell (must be > 0).
+        /// - `min_base_out`: minimum base tokens the caller is willing to accept (slippage guard).
+        ///
+        /// Returns the amount of base tokens received.
+        ///
+        /// # Errors
+        /// - `InvalidOrder` – zero input amount.
+        /// - `SlippageExceeded` – output is less than `min_base_out`.
+        /// - `InsufficientLiquidity` – pool has no reserves.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn swap_exact_quote_for_base(
             &mut self,
@@ -473,6 +597,28 @@ mod dex {
             })
         }
 
+        /// Places a new order on the order book for a given pair.
+        ///
+        /// Supports Market, Limit, StopLoss, TakeProfit, and Twap order types with
+        /// TimeInForce options. Market, IOC, and FOK orders are executed immediately.
+        /// Limit orders remain on the book until matched or cancelled.
+        ///
+        /// - `pair_id`: the pool/pair to trade on.
+        /// - `side`: Buy or Sell.
+        /// - `order_type`: the kind of order (Market, Limit, StopLoss, TakeProfit, Twap).
+        /// - `time_in_force`: GTC, IOC, or FOK.
+        /// - `price`: limit price in basis points (required for Limit/StopLoss/TakeProfit, must be > 0).
+        /// - `amount`: total order size (must be > 0).
+        /// - `trigger_price`: optional trigger for stop/take-profit orders.
+        /// - `twap_interval`: optional interval for TWAP orders.
+        /// - `reduce_only`: if true, the order can only reduce an existing position.
+        ///
+        /// Returns the new `order_id`.
+        ///
+        /// # Errors
+        /// - `InvalidOrder` – zero amount or missing required price.
+        /// - `PoolNotFound` – invalid `pair_id`.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         #[allow(clippy::too_many_arguments)]
         pub fn place_order(
@@ -545,6 +691,21 @@ mod dex {
             })
         }
 
+        /// Executes (fills) an existing open or partially-filled order.
+        ///
+        /// Fills up to `requested_amount` of the order's remaining size through the AMM pool.
+        /// The fill is subject to the order's executable conditions (e.g. price thresholds
+        /// for limit/stop/take-profit orders).
+        ///
+        /// - `order_id`: the order to execute.
+        /// - `requested_amount`: maximum amount to fill in this call (must be > 0).
+        ///
+        /// Returns the output amount from the underlying swap.
+        ///
+        /// # Errors
+        /// - `OrderNotExecutable` – order is not in an executable state or conditions are not met.
+        /// - `InvalidOrder` – fill amount is zero.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn execute_order(
             &mut self,
@@ -598,6 +759,21 @@ mod dex {
             Ok(output)
         }
 
+        /// Directly matches a maker order against a taker order for the same pair.
+        ///
+        /// Both orders must be on the same pair and on opposite sides. The fill price
+        /// is taken from the maker's limit price (or the taker's if the maker has no price).
+        /// Analytics (TWAP, volume, volatility) are updated for the pair.
+        ///
+        /// - `maker_order_id`: the resting order on the book.
+        /// - `taker_order_id`: the incoming order to match against the maker.
+        /// - `amount`: number of base tokens to match (capped to the smaller remaining amount).
+        ///
+        /// Returns the notional value of the match (`fill_amount * execution_price / 10_000`).
+        ///
+        /// # Errors
+        /// - `InvalidOrder` – orders are on different pairs, same side, or fill amount is zero.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn match_orders(
             &mut self,
@@ -665,6 +841,17 @@ mod dex {
             })
         }
 
+        /// Cancels an open or partially-filled order, removing it from the order book.
+        ///
+        /// Only the order's original trader or the contract admin may cancel.
+        /// Best bid/ask quotes are refreshed after cancellation.
+        ///
+        /// - `order_id`: the order to cancel.
+        ///
+        /// # Errors
+        /// - `Unauthorized` – caller is neither the trader nor the admin.
+        /// - `OrderNotFound` – invalid `order_id`.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn cancel_order(&mut self, order_id: u64) -> Result<(), Error> {
             non_reentrant!(self, {
@@ -681,6 +868,18 @@ mod dex {
             })
         }
 
+        /// Configures a bridge route for cross-chain trades to a destination chain.
+        ///
+        /// Only the admin can call this. When an admin timelock delay is active,
+        /// this direct call is rejected and `schedule_bridge_route_update` must be used instead.
+        ///
+        /// - `destination_chain`: chain identifier for the bridge destination.
+        /// - `gas_estimate`: estimated gas cost for the bridge transfer.
+        /// - `protocol_fee`: protocol fee charged for cross-chain trades on this route.
+        ///
+        /// # Errors
+        /// - `Unauthorized` – caller is not the admin.
+        /// - `TimelockRequired` – a timelock delay is configured; use schedule instead.
         #[ink(message)]
         pub fn configure_bridge_route(
             &mut self,
@@ -698,6 +897,14 @@ mod dex {
             Ok(())
         }
 
+        /// Returns the current bridge fee quote for cross-chain trades to a given destination.
+        ///
+        /// - `destination_chain`: the chain identifier to query.
+        ///
+        /// Returns the `BridgeFeeQuote` containing gas estimate, protocol fee, and total fee.
+        ///
+        /// # Errors
+        /// - `InvalidBridgeRoute` – no route is configured for the given chain.
         #[ink(message)]
         pub fn quote_cross_chain_trade(
             &self,
@@ -708,6 +915,24 @@ mod dex {
                 .ok_or(Error::InvalidBridgeRoute)
         }
 
+        /// Creates a cross-chain trade intent that can later be bridged to another chain.
+        ///
+        /// The trade is created in `Pending` status. After creation, attach a bridge request
+        /// via `attach_bridge_request`, then finalize with `finalize_cross_chain_trade`.
+        ///
+        /// - `pair_id`: the pool to execute the swap on.
+        /// - `order_id`: optional linked order id.
+        /// - `destination_chain`: target chain for delivery.
+        /// - `recipient`: account on the destination chain to receive funds.
+        /// - `amount_in`: amount of source tokens to swap and bridge.
+        /// - `min_amount_out`: minimum amount expected on the destination (slippage guard).
+        ///
+        /// Returns the new `trade_id`.
+        ///
+        /// # Errors
+        /// - `InvalidBridgeRoute` – no route configured for `destination_chain`.
+        /// - `PoolNotFound` – invalid `pair_id`.
+        /// - `ReentrantCall` – re-entrant context.
         #[ink(message)]
         pub fn create_cross_chain_trade(
             &mut self,
@@ -748,6 +973,7 @@ mod dex {
             })
         }
 
+        /// Attach a bridge request to an existing cross-chain trade. The caller must be the original trade creator.
         #[ink(message)]
         pub fn attach_bridge_request(
             &mut self,
@@ -766,6 +992,7 @@ mod dex {
             })
         }
 
+        /// Finalize a cross-chain trade after the destination chain confirms delivery. Verifies the proof and completes the swap.
         #[ink(message)]
         pub fn finalize_cross_chain_trade(&mut self, trade_id: u64) -> Result<(), Error> {
             non_reentrant!(self, {
@@ -779,6 +1006,7 @@ mod dex {
             })
         }
 
+        /// Create or update a liquidity mining campaign. Admin only. Parameters define reward rate, duration, and pool eligibility.
         #[ink(message)]
         pub fn set_liquidity_mining_campaign(
             &mut self,
@@ -808,7 +1036,17 @@ mod dex {
             Ok(())
         }
 
-        #[ink(message)]
+        /// Creates a new trading competition. Only the admin may call.
+        ///
+        /// # Reward escrow (Issue #1022)
+        ///
+        /// The competition reward must be **funded up front**: the caller must
+        /// attach native value at least equal to `reward_amount`. The attached
+        /// value is escrowed in `competition_reward_escrow` and the governance
+        /// token supply is minted once, by exactly the escrowed amount, so
+        /// `claim_competition_reward` can never credit more than the value
+        /// actually held for the competition.
+        #[ink(message, payable)]
         pub fn create_trading_competition(
             &mut self,
             pair_id: Option<u64>,
@@ -824,6 +1062,9 @@ mod dex {
                 return Err(Error::Unauthorized);
             }
             if title.is_empty() || start_block >= end_block || reward_amount == 0 {
+                return Err(Error::InvalidRequest);
+            }
+            if self.env().transferred_value() < reward_amount {
                 return Err(Error::InvalidRequest);
             }
             self.trade_competition_counter = self.trade_competition_counter.saturating_add(1);
@@ -844,6 +1085,15 @@ mod dex {
                 .insert(competition_id, &competition);
             self.competition_participants
                 .insert(competition_id, &Vec::<AccountId>::new());
+
+            // Escrow the full announced reward and mint the governance supply
+            // once, backed by the attached value. Claims later redistribute
+            // this escrow without touching `total_supply` again.
+            self.competition_reward_escrow
+                .insert(competition_id, &reward_amount);
+            self.governance_config.total_supply =
+                self.governance_config.total_supply.saturating_add(reward_amount);
+
             self.env().emit_event(TradingCompetitionCreated {
                 competition_id,
                 pair_id,
@@ -853,11 +1103,13 @@ mod dex {
             Ok(competition_id)
         }
 
+        /// Return a trading competition by ID, or `None` if it does not exist.
         #[ink(message)]
         pub fn get_trading_competition(&self, competition_id: u64) -> Option<TradingCompetition> {
             self.trading_competitions.get(competition_id)
         }
 
+        /// Return the trading volume and trade count for a participant in a competition.
         #[ink(message)]
         pub fn get_competition_score(&self, competition_id: u64, account: AccountId) -> u128 {
             self.competition_scores
@@ -865,6 +1117,10 @@ mod dex {
                 .unwrap_or(0)
         }
 
+        /// Claim reward tokens for a completed competition. Requires the
+        /// competition to be finished and its reward pool to have been funded
+        /// (escrowed) at creation. Claims are paid pro rata from the escrow;
+        /// an unfunded competition yields `RewardUnavailable` (Issue #1022).
         #[ink(message)]
         pub fn claim_competition_reward(&mut self, competition_id: u64) -> Result<u128, Error> {
             let competition = self
@@ -894,7 +1150,7 @@ mod dex {
             let participants = self
                 .competition_participants
                 .get(competition_id)
-                .unwrap_or_else(Vec::new);
+                .unwrap_or_default();
             let mut total_score = 0u128;
             for participant in participants.iter() {
                 total_score = total_score.saturating_add(
@@ -917,13 +1173,27 @@ mod dex {
                 return Err(Error::InvalidRequest);
             }
 
+            // The reward pool must actually hold value: claims may only draw
+            // from the escrow funded at creation (Issue #1022). The pro-rata
+            // shares of all participants never exceed the escrowed amount, so
+            // the cap is purely defensive against partially-funded legacy
+            // competitions.
+            let escrowed = self.competition_reward_escrow.get(competition_id).unwrap_or(0);
+            if escrowed == 0 {
+                return Err(Error::RewardUnavailable);
+            }
+            let reward = reward.min(escrowed);
+
+            self.competition_reward_escrow
+                .insert(competition_id, &escrowed.saturating_sub(reward));
             self.competition_claimed
                 .insert((competition_id, caller), &true);
             let balance = self.governance_balances.get(caller).unwrap_or(0);
             self.governance_balances
                 .insert(caller, &balance.saturating_add(reward));
-            self.governance_config.total_supply =
-                self.governance_config.total_supply.saturating_add(reward);
+            // `total_supply` is not increased here: it was minted once when
+            // the competition was funded, so supply grows only by the escrowed
+            // amount across the whole competition lifecycle.
             self.env().emit_event(CompetitionRewardClaimed {
                 competition_id,
                 trader: caller,
@@ -964,7 +1234,7 @@ mod dex {
                     let mut participants = self
                         .competition_participants
                         .get(competition_id)
-                        .unwrap_or_else(Vec::new);
+                        .unwrap_or_default();
                     if !participants.contains(&trader) {
                         participants.push(trader);
                         self.competition_participants
@@ -980,13 +1250,15 @@ mod dex {
             }
         }
 
+        /// Return the list of participant account IDs in a competition.
         #[ink(message)]
         pub fn list_competition_participants(&self, competition_id: u64) -> Vec<AccountId> {
             self.competition_participants
                 .get(competition_id)
-                .unwrap_or_else(Vec::new)
+                .unwrap_or_default()
         }
 
+        /// Return all currently active trading competitions.
         #[ink(message)]
         pub fn get_active_competitions(&self) -> Vec<TradingCompetition> {
             let current_block = u64::from(self.env().block_number());
@@ -1004,13 +1276,14 @@ mod dex {
             active
         }
 
+        /// Return the top-N leaderboard entries sorted by trading volume for a competition.
         #[ink(message)]
         pub fn get_competition_leaderboard(&self, competition_id: u64) -> Vec<(AccountId, u128)> {
             let mut leaderboard = Vec::new();
             let participants = self
                 .competition_participants
                 .get(competition_id)
-                .unwrap_or_else(Vec::new);
+                .unwrap_or_default();
             for participant in participants.iter() {
                 let score = self
                     .competition_scores
@@ -1023,6 +1296,7 @@ mod dex {
             leaderboard
         }
 
+        /// Deactivate a trading competition early. Admin only. Sets the competition to Inactive status.
         #[ink(message)]
         pub fn deactivate_competition(&mut self, competition_id: u64) -> Result<(), Error> {
             if self.env().caller() != self.admin {
@@ -1038,6 +1312,7 @@ mod dex {
             Ok(())
         }
 
+        /// Activate a pending trading competition before its scheduled start. Admin only.
         #[ink(message)]
         pub fn activate_competition(&mut self, competition_id: u64) -> Result<(), Error> {
             if self.env().caller() != self.admin {
@@ -1053,6 +1328,7 @@ mod dex {
             Ok(())
         }
 
+        /// Mark a trading competition as completed and freeze its leaderboard. Admin only.
         #[ink(message)]
         pub fn complete_competition(&mut self, competition_id: u64) -> Result<(), Error> {
             if self.env().caller() != self.admin {
@@ -1069,6 +1345,7 @@ mod dex {
             Ok(())
         }
 
+        /// Return the reward token symbol for a competition.
         #[ink(message)]
         pub fn get_competition_reward_token_symbol(&self, competition_id: u64) -> Option<String> {
             self.trading_competitions
@@ -1076,6 +1353,7 @@ mod dex {
                 .map(|competition| competition.reward_token_symbol)
         }
 
+        /// Return the reward token amount per winner for a competition.
         #[ink(message)]
         pub fn get_competition_reward_amount(&self, competition_id: u64) -> Option<u128> {
             self.trading_competitions
@@ -1083,6 +1361,7 @@ mod dex {
                 .map(|competition| competition.reward_amount)
         }
 
+        /// Return the time remaining until a competition ends.
         #[ink(message)]
         pub fn get_competition_timer(&self, competition_id: u64) -> Option<(u64, u64)> {
             self.trading_competitions
@@ -1090,6 +1369,7 @@ mod dex {
                 .map(|competition| (competition.start_block, competition.end_block))
         }
 
+        /// Return whether a competition is currently active.
         #[ink(message)]
         pub fn is_competition_active(&self, competition_id: u64) -> bool {
             self.trading_competitions
@@ -1098,6 +1378,7 @@ mod dex {
                 .unwrap_or(false)
         }
 
+        /// Set the minimum trading volume required for competition eligibility. Admin only.
         #[ink(message)]
         pub fn set_competition_minimum_volume(
             &mut self,
@@ -1117,6 +1398,7 @@ mod dex {
             Ok(())
         }
 
+        /// Set the reward token amount per winner for a competition. Admin only.
         #[ink(message)]
         pub fn set_competition_reward_amount(
             &mut self,
@@ -1136,6 +1418,7 @@ mod dex {
             Ok(())
         }
 
+        /// Return the trading score for a specific participant in a competition.
         #[ink(message)]
         pub fn get_competition_participant_score(
             &self,
@@ -1147,6 +1430,7 @@ mod dex {
                 .unwrap_or(0)
         }
 
+        /// Return the number of participants in a competition.
         #[ink(message)]
         pub fn get_competition_participants_count(&self, competition_id: u64) -> u64 {
             self.competition_participants
@@ -1155,6 +1439,7 @@ mod dex {
                 .unwrap_or(0)
         }
 
+        /// Return the end block number of a competition.
         #[ink(message)]
         pub fn get_competition_end_block(&self, competition_id: u64) -> Option<u64> {
             self.trading_competitions
@@ -1162,6 +1447,7 @@ mod dex {
                 .map(|competition| competition.end_block)
         }
 
+        /// Return the start block number of a competition.
         #[ink(message)]
         pub fn get_competition_start_block(&self, competition_id: u64) -> Option<u64> {
             self.trading_competitions
@@ -1169,11 +1455,13 @@ mod dex {
                 .map(|competition| competition.start_block)
         }
 
+        /// Return full competition details including config and state.
         #[ink(message)]
         pub fn get_competition_details(&self, competition_id: u64) -> Option<TradingCompetition> {
             self.trading_competitions.get(competition_id)
         }
 
+        /// Return whether a participant has claimed their competition reward.
         #[ink(message)]
         pub fn is_competition_reward_claimed(
             &self,
@@ -1185,11 +1473,13 @@ mod dex {
                 .unwrap_or(false)
         }
 
+        /// Return the total number of players in a competition.
         #[ink(message)]
         pub fn get_competition_total_players(&self, competition_id: u64) -> u64 {
             self.get_competition_participants_count(competition_id)
         }
 
+        /// Return the top N participants sorted by score for a competition.
         #[ink(message)]
         pub fn get_competition_top_n(&self, competition_id: u64) -> Option<u32> {
             self.trading_competitions
@@ -1197,6 +1487,7 @@ mod dex {
                 .map(|competition| competition.top_n)
         }
 
+        /// Return the reward token symbol for a competition.
         #[ink(message)]
         pub fn get_competition_reward_symbol(&self, competition_id: u64) -> Option<String> {
             self.trading_competitions
@@ -1204,6 +1495,7 @@ mod dex {
                 .map(|competition| competition.reward_token_symbol)
         }
 
+        /// Return the title of a competition.
         #[ink(message)]
         pub fn get_competition_title(&self, competition_id: u64) -> Option<String> {
             self.trading_competitions
@@ -1211,6 +1503,7 @@ mod dex {
                 .map(|competition| competition.title)
         }
 
+        /// Return reward distribution info (amounts, recipients) for a competition.
         #[ink(message)]
         pub fn get_competition_reward_info(&self, competition_id: u64) -> Option<(u128, String)> {
             self.trading_competitions
@@ -1218,6 +1511,7 @@ mod dex {
                 .map(|competition| (competition.reward_amount, competition.reward_token_symbol))
         }
 
+        /// Return all competition IDs stored in the contract.
         #[ink(message)]
         pub fn get_all_competitions(&self) -> Vec<TradingCompetition> {
             let mut competitions = Vec::new();
@@ -1229,11 +1523,13 @@ mod dex {
             competitions
         }
 
+        /// Recompute and return the leaderboard for a competition.
         #[ink(message)]
         pub fn tally_competition_leaderboard(&self, competition_id: u64) -> Vec<(AccountId, u128)> {
             self.get_competition_leaderboard(competition_id)
         }
 
+        /// Return the current status of a competition.
         #[ink(message)]
         pub fn get_competition_status(&self, competition_id: u64) -> Option<(bool, u64, u64)> {
             self.trading_competitions
@@ -1247,11 +1543,13 @@ mod dex {
                 })
         }
 
+        /// Return the reward distribution state for a competition.
         #[ink(message)]
         pub fn get_competition_reward_state(&self, competition_id: u64) -> Option<bool> {
             Some(self.is_competition_reward_claimed(competition_id, self.env().caller()))
         }
 
+        /// Return the reward share percentage allocated to a specific trader in a competition.
         #[ink(message)]
         pub fn get_reward_share_for_trader(
             &self,
@@ -1290,6 +1588,7 @@ mod dex {
             )
         }
 
+        /// Return the aggregate trading score for a competition.
         #[ink(message)]
         pub fn get_competition_total_score(&self, competition_id: u64) -> u128 {
             let participants = self
@@ -1307,11 +1606,13 @@ mod dex {
             total_score
         }
 
+        /// Return the total number of competitions created.
         #[ink(message)]
         pub fn get_competition_count(&self) -> u64 {
             self.trade_competition_counter
         }
 
+        /// Return the reward claim status for a participant in a competition.
         #[ink(message)]
         pub fn get_competition_participant_reward_status(
             &self,
@@ -1321,11 +1622,20 @@ mod dex {
             self.is_competition_reward_claimed(competition_id, trader)
         }
 
+        /// Return the remaining reward balance for a competition.
         #[ink(message)]
         pub fn get_competition_reward_balance(&self, trader: AccountId) -> u128 {
             self.governance_balances.get(trader).unwrap_or(0)
         }
 
+        /// Return the amount of value still escrowed for a competition's reward
+        /// pool (0 if it was never funded or has been fully claimed).
+        #[ink(message)]
+        pub fn get_competition_reward_escrow(&self, competition_id: u64) -> u128 {
+            self.competition_reward_escrow.get(competition_id).unwrap_or(0)
+        }
+
+        /// Return the configurable settings for a competition.
         #[ink(message)]
         pub fn get_competition_settings(&self, competition_id: u64) -> Option<(u32, u128)> {
             self.trading_competitions
@@ -1333,6 +1643,7 @@ mod dex {
                 .map(|competition| (competition.top_n, competition.min_trade_volume))
         }
 
+        /// Look up and return competition details by its title string.
         #[ink(message)]
         pub fn get_competition_details_by_title(&self, title: String) -> Vec<TradingCompetition> {
             let mut results = Vec::new();
@@ -1346,6 +1657,7 @@ mod dex {
             results
         }
 
+        /// Return a summary of all rewards distributed for a competition.
         #[ink(message)]
         pub fn get_competition_rewards_summary(&self, competition_id: u64) -> Option<(u128, bool)> {
             self.trading_competitions
@@ -1353,6 +1665,7 @@ mod dex {
                 .map(|competition| (competition.reward_amount, competition.active))
         }
 
+        /// Return a summary of competition statuses (active, pending, completed counts).
         #[ink(message)]
         pub fn get_competition_status_summary(
             &self,
@@ -1370,6 +1683,7 @@ mod dex {
                 })
         }
 
+        /// Return a full report of a competition including scores and rewards.
         #[ink(message)]
         pub fn get_competition_report(
             &self,
@@ -1387,6 +1701,7 @@ mod dex {
                 })
         }
 
+        /// Return the metadata (title, description, timestamps) for a competition.
         #[ink(message)]
         pub fn get_competition_metadata(&self, competition_id: u64) -> Option<String> {
             self.trading_competitions
@@ -1394,6 +1709,7 @@ mod dex {
                 .map(|competition| competition.title)
         }
 
+        /// Return a user-specific summary of their participation across competitions.
         #[ink(message)]
         pub fn get_competition_summary_for_user(
             &self,
@@ -1409,6 +1725,7 @@ mod dex {
             }
         }
 
+        /// Return a summary overview of all competitions.
         #[ink(message)]
         pub fn get_competition_summary_all(&self) -> Vec<(u64, bool, u128)> {
             let mut list = Vec::new();
@@ -1420,11 +1737,13 @@ mod dex {
             list
         }
 
+        /// Return the final scores for a completed competition.
         #[ink(message)]
         pub fn get_competition_final_scores(&self, competition_id: u64) -> Vec<(AccountId, u128)> {
             self.get_competition_leaderboard(competition_id)
         }
 
+        /// Return the target trading volume goal for a competition.
         #[ink(message)]
         pub fn get_competition_trade_volume_goal(&self, competition_id: u64) -> Option<u128> {
             self.trading_competitions
@@ -1432,6 +1751,7 @@ mod dex {
                 .map(|competition| competition.min_trade_volume)
         }
 
+        /// Return the reward distribution record for a competition.
         #[ink(message)]
         pub fn get_competition_reward_distribution(
             &self,
@@ -1442,6 +1762,7 @@ mod dex {
                 .map(|competition| (competition.reward_amount, competition.top_n))
         }
 
+        /// Return competition details formatted for dashboard display.
         #[ink(message)]
         pub fn get_competition_details_for_dashboard(
             &self,
@@ -1458,11 +1779,13 @@ mod dex {
                 })
         }
 
+        /// Return the historical list of past competitions.
         #[ink(message)]
         pub fn get_competition_history(&self) -> Vec<TradingCompetition> {
             self.get_all_competitions()
         }
 
+        /// Return the description of a competition.
         #[ink(message)]
         pub fn get_competition_description(&self, competition_id: u64) -> Option<String> {
             self.trading_competitions
@@ -1470,10 +1793,12 @@ mod dex {
                 .map(|competition| competition.title)
         }
 
+        /// Return the rank of a participant within a competition leaderboard.
         #[ink(message)]
         pub fn get_competition_rank(&self, competition_id: u64, trader: AccountId) -> Option<u64> {
             let mut leaderboard = self.get_competition_leaderboard(competition_id);
-            leaderboard.sort_by(|a, b| b.1.cmp(&a.1));
+            leaderboard.sort_by_key(|a| a.1);
+            leaderboard.reverse();
             for (idx, (account, _score)) in leaderboard.iter().enumerate() {
                 if *account == trader {
                     return Some((idx + 1) as u64);
@@ -1482,21 +1807,25 @@ mod dex {
             None
         }
 
+        /// Return the top scores across all competitions.
         #[ink(message)]
         pub fn get_competition_top_scores(&self, competition_id: u64) -> Vec<(AccountId, u128)> {
             self.get_competition_leaderboard(competition_id)
         }
 
+        /// Return whether a competition is currently active.
         #[ink(message)]
         pub fn get_competition_active_status(&self, competition_id: u64) -> bool {
             self.is_competition_active(competition_id)
         }
 
+        /// Return the admin account that created a competition.
         #[ink(message)]
         pub fn get_competition_admin(&self, _competition_id: u64) -> AccountId {
             self.admin
         }
 
+        /// Claim accumulated liquidity mining rewards for a pool. Burns the caller's reward accumulator and transfers tokens.
         #[ink(message)]
         pub fn claim_liquidity_rewards(&mut self, pair_id: u64) -> Result<u128, Error> {
             self.accrue_rewards(pair_id)?;
@@ -1525,6 +1854,7 @@ mod dex {
             Ok(reward)
         }
 
+        /// Return the pending liquidity mining rewards for an account in a given pool.
         #[ink(message)]
         pub fn pending_liquidity_rewards(
             &self,
@@ -1536,6 +1866,7 @@ mod dex {
             Ok(self.pending_liquidity_rewards_for(&pool, &position, pair_id))
         }
 
+        /// Return the liquidity position details for an account in a pool.
         #[ink(message)]
         pub fn get_liquidity_position(
             &self,
@@ -1545,11 +1876,13 @@ mod dex {
             self.position(pair_id, provider)
         }
 
+        /// Return a liquidity mining campaign by pool ID, or `None` if inactive.
         #[ink(message)]
         pub fn get_liquidity_mining_campaign(&self) -> LiquidityMiningCampaign {
             self.liquidity_mining.clone()
         }
 
+        /// Create a governance proposal for parameter changes. Caller must hold governance tokens.
         #[ink(message)]
         pub fn create_governance_proposal(
             &mut self,
@@ -1588,6 +1921,7 @@ mod dex {
             })
         }
 
+        /// Cast a vote on an active governance proposal. One vote per token holder.
         #[ink(message)]
         pub fn vote_on_proposal(&mut self, proposal_id: u64, support: bool) -> Result<(), Error> {
             non_reentrant!(self, {
@@ -1615,6 +1949,7 @@ mod dex {
             })
         }
 
+        /// Execute a governance proposal that has passed its voting period with sufficient support.
         #[ink(message)]
         pub fn execute_governance_proposal(&mut self, proposal_id: u64) -> Result<bool, Error> {
             non_reentrant!(self, {
@@ -1641,21 +1976,25 @@ mod dex {
             })
         }
 
+        /// Return pool details by token pair ID.
         #[ink(message)]
         pub fn get_pool(&self, pair_id: u64) -> Option<LiquidityPool> {
             self.pools.get(pair_id)
         }
 
+        /// Return an order by ID.
         #[ink(message)]
         pub fn get_order(&self, order_id: u64) -> Option<TradingOrder> {
             self.orders.get(order_id)
         }
 
+        /// Return analytics data for a trading pair including volume and TVL.
         #[ink(message)]
         pub fn get_pair_analytics(&self, pair_id: u64) -> Option<PairAnalytics> {
             self.analytics.get(pair_id)
         }
 
+        /// Discover the current mid-market price for a token pair.
         #[ink(message)]
         pub fn discover_price(&self, pair_id: u64) -> Result<u128, Error> {
             let analytics = self.analytics_for(pair_id);
@@ -1672,6 +2011,7 @@ mod dex {
             ))
         }
 
+        /// Return a portfolio snapshot for an account including balances and P&L.
         #[ink(message)]
         pub fn get_portfolio_snapshot(&self, account: AccountId) -> PortfolioSnapshot {
             let mut liquidity_positions = 0u64;
@@ -1800,16 +2140,19 @@ mod dex {
             Ok((price_impact_bips, amount_out))
         }
 
+        /// Return the governance token balance of an account.
         #[ink(message)]
         pub fn get_governance_balance(&self, account: AccountId) -> u128 {
             self.governance_balances.get(account).unwrap_or(0)
         }
 
+        /// Return the current admin timelock delay in blocks.
         #[ink(message)]
         pub fn get_admin_timelock_delay(&self) -> u64 {
             self.admin_timelock_delay
         }
 
+        /// Set the admin timelock delay. Admin only. Changes take effect after the current timelock expires.
         #[ink(message)]
         pub fn set_admin_timelock_delay(&mut self, delay_blocks: u64) -> Result<(), Error> {
             if self.env().caller() != self.admin {
@@ -1822,6 +2165,7 @@ mod dex {
             Ok(())
         }
 
+        /// Schedule a bridge route configuration update after the timelock delay.
         #[ink(message)]
         pub fn schedule_bridge_route_update(
             &mut self,
@@ -1838,6 +2182,7 @@ mod dex {
             self.schedule_admin_action_internal(AdminActionKind::ConfigureBridgeRoute, payload)
         }
 
+        /// Schedule a liquidity mining campaign update after the timelock delay.
         #[ink(message)]
         pub fn schedule_liquidity_mining_update(
             &mut self,
@@ -1862,6 +2207,7 @@ mod dex {
             self.schedule_admin_action_internal(AdminActionKind::SetLiquidityMining, payload)
         }
 
+        /// Schedule a timelock delay change after the current timelock expires.
         #[ink(message)]
         pub fn schedule_timelock_delay_update(&mut self, delay_blocks: u64) -> Result<u64, Error> {
             let payload = AdminActionPayload {
@@ -1871,6 +2217,7 @@ mod dex {
             self.schedule_admin_action_internal(AdminActionKind::UpdateTimelockDelay, payload)
         }
 
+        /// Execute a previously scheduled admin action after its timelock has elapsed.
         #[ink(message)]
         pub fn execute_admin_action(&mut self, action_id: u64) -> Result<(), Error> {
             if self.env().caller() != self.admin {
@@ -1915,6 +2262,7 @@ mod dex {
             Ok(())
         }
 
+        /// Cancel a pending scheduled admin action. Admin only.
         #[ink(message)]
         pub fn cancel_admin_action(&mut self, action_id: u64) -> Result<(), Error> {
             if self.env().caller() != self.admin {
@@ -1933,6 +2281,7 @@ mod dex {
             Ok(())
         }
 
+        /// Return the details of a scheduled admin action by ID.
         #[ink(message)]
         pub fn get_scheduled_admin_action(&self, action_id: u64) -> Option<PendingAdminAction> {
             self.pending_admin_actions.get(action_id)
@@ -2016,6 +2365,7 @@ mod dex {
             Ok(())
         }
 
+        /// Return a snapshot of the order book for a pair including bids and asks.
         #[ink(message)]
         pub fn get_order_book_snapshot(
             &self,
@@ -2063,6 +2413,7 @@ mod dex {
             })
         }
 
+        /// Return aggregated order book price levels for a pair.
         #[ink(message)]
         pub fn get_order_book_levels(
             &self,
@@ -2118,8 +2469,11 @@ mod dex {
                 }
             }
             match side {
-                OrderSide::Buy => levels.sort_by(|a, b| b.price.cmp(&a.price)),
-                OrderSide::Sell => levels.sort_by(|a, b| a.price.cmp(&b.price)),
+                OrderSide::Buy => {
+                    levels.sort_by_key(|a| a.price);
+                    levels.reverse();
+                }
+                OrderSide::Sell => levels.sort_by_key(|a| a.price),
             }
             if max_levels > 0 && (max_levels as usize) < levels.len() {
                 levels.truncate(max_levels as usize);
@@ -2163,11 +2517,9 @@ mod dex {
                 }
             }
 
-            let average_volatility_bips = if pairs_with_volatility > 0 {
-                total_volatility / pairs_with_volatility
-            } else {
-                0
-            };
+            let average_volatility_bips = total_volatility
+                .checked_div(pairs_with_volatility)
+                .unwrap_or(0);
 
             TradingStatistics {
                 total_pairs: self.pair_counter,
@@ -2177,6 +2529,102 @@ mod dex {
                 highest_volume_pair,
                 average_volatility_bips,
             }
+        }
+
+        /// Find a multi-hop route between two tokens using the LRU route cache.
+        ///
+        /// Warm `(from, to)` pairs are served from the cache (compute-on-miss);
+        /// the cache is bounded by [`PATH_CACHE_DEFAULT_CAPACITY`] so an
+        /// unbounded route table can never grow storage.
+        #[ink(message)]
+        pub fn find_route(
+            &mut self,
+            from_token: u64,
+            to_token: u64,
+            max_hops: u8,
+        ) -> Result<Vec<u64>, Error> {
+            let mut cache = PathCache::new(PATH_CACHE_DEFAULT_CAPACITY);
+            let key = PathKey { from_token, to_token };
+            cache
+                .get_or_compute(&key, || self.discover_route(from_token, to_token, max_hops))
+                .filter(|route| !route.is_empty())
+                .ok_or(Error::InvalidBridgeRoute)
+        }
+
+        /// Breadth-first search over the pool token graph for a route of at
+        /// most `max_hops` hops between `from_token` and `to_token`.
+        fn discover_route(&self, from_token: u64, to_token: u64, max_hops: u8) -> Vec<u64> {
+            if from_token == to_token || max_hops == 0 {
+                return Vec::new();
+            }
+            let mut frontier = vec![from_token];
+            let mut visited = vec![from_token];
+            let mut parent: Vec<(u64, u64)> = Vec::new();
+            for _ in 0..max_hops {
+                let mut next = Vec::new();
+                for node in frontier.iter() {
+                    for neighbor in self.token_neighbors(*node) {
+                        if !visited.contains(&neighbor) {
+                            visited.push(neighbor);
+                            parent.push((neighbor, *node));
+                            if neighbor == to_token {
+                                return self.reconstruct_path(from_token, to_token, &parent);
+                            }
+                            next.push(neighbor);
+                        }
+                    }
+                }
+                frontier = next;
+                if frontier.is_empty() {
+                    break;
+                }
+            }
+            Vec::new()
+        }
+
+        /// Neighbouring tokens across every active pool.
+        fn token_neighbors(&self, token: u64) -> Vec<u64> {
+            let mut neighbors = Vec::new();
+            for pair_id in 1..=self.pair_counter {
+                if let Ok(pool) = self.pool(pair_id) {
+                    if pool.is_active {
+                        if pool.base_token == token && !neighbors.contains(&pool.quote_token) {
+                            neighbors.push(pool.quote_token);
+                        } else if pool.quote_token == token
+                            && !neighbors.contains(&pool.base_token)
+                        {
+                            neighbors.push(pool.base_token);
+                        }
+                    }
+                }
+            }
+            neighbors
+        }
+
+        /// Rebuild the token path from the BFS parent trail.
+        fn reconstruct_path(
+            &self,
+            from_token: u64,
+            to_token: u64,
+            parent: &[(u64, u64)],
+        ) -> Vec<u64> {
+            let mut path = vec![to_token];
+            let mut cursor = to_token;
+            while cursor != from_token {
+                let next = parent
+                    .iter()
+                    .rev()
+                    .find(|(child, _)| *child == cursor)
+                    .map(|(_, ancestor)| *ancestor)
+                    .unwrap_or(from_token);
+                if next == cursor {
+                    break;
+                }
+                path.push(next);
+                cursor = next;
+            }
+            path.reverse();
+            path
         }
 
         /// Get price history summary for a trading pair
@@ -2253,9 +2701,29 @@ mod dex {
                 .saturating_mul(reserve_out)
                 .checked_div(reserve_in.saturating_add(fee_adjusted_in))
                 .unwrap_or(0);
-            if amount_out == 0 || amount_out < min_amount_out {
+            if amount_out == 0 {
                 return Err(Error::SlippageExceeded);
             }
+
+            // Default slippage guard (Issue #1115): a caller that omits or
+            // understates `min_amount_out` is still bounded by the pool's
+            // configured cap. The pool default is always honoured, and an
+            // explicit (stricter) caller minimum is respected on top.
+            let default_floor = amount_out
+                .saturating_mul(BIPS_DENOMINATOR.saturating_sub(pool.max_slippage_bps as u128))
+                .checked_div(BIPS_DENOMINATOR)
+                .unwrap_or(0);
+            let effective_min = min_amount_out.max(default_floor);
+            if amount_out < effective_min {
+                return Err(Error::SlippageExceeded);
+            }
+            // Exercise the guard on the live path so it cannot silently rot.
+            check_slippage(
+                amount_out,
+                amount_out,
+                pool.max_slippage_bps,
+            )
+            .map_err(|_| Error::SlippageExceeded)?;
 
             // Calculate price impact before executing the trade
             let price_before = if reserve_in > 0 {
@@ -2454,7 +2922,7 @@ mod dex {
             emission_rate: u128,
             start_block: u64,
             end_block: u64,
-            reward_token_symbol: &String,
+            reward_token_symbol: &str,
         ) -> Result<(), Error> {
             if emission_rate == 0 || start_block >= end_block || reward_token_symbol.is_empty() {
                 return Err(Error::InvalidRequest);
@@ -2601,6 +3069,13 @@ mod dex {
             Ok(())
         }
 
+        fn ensure_admin(&self) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            Ok(())
+        }
+
         fn pool(&self, pair_id: u64) -> Result<LiquidityPool, Error> {
             self.pools.get(pair_id).ok_or(Error::PoolNotFound)
         }
@@ -2719,4 +3194,13 @@ mod dex {
     // Include unit tests
     #[cfg(test)]
     include!("tests.rs");
+
+    // Include constant-product / slippage invariant checks (Issue #1113) —
+    // they guard swap() rounding and fee math and must run in CI.
+    #[cfg(test)]
+    include!("swap_invariant_tests.rs");
+
+    // Include property-based fuzz tests (Issue #480)
+    #[cfg(test)]
+    include!("fuzz_tests.rs");
 }

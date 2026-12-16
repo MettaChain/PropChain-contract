@@ -1,11 +1,32 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std, no_main)]
+#![allow(
+    clippy::too_many_arguments,
+    dead_code,
+    clippy::needless_borrows_for_generic_args,
+    clippy::manual_checked_ops
+)]
+
+// Required by the standalone `delegation` helper module in no_std builds.
+extern crate alloc;
+
+// Standalone governance helpers wired into the build per Issue #982 (they
+// were previously dead files that were never compiled or tested). They are
+// unit-tested by `cargo test -p propchain-governance`; exposing them on the
+// on-chain message surface remains a separate feature decision.
+pub mod delegation;
+pub mod treasury;
+
+#[cfg(test)]
+mod snapshot_tests;
 
 #[ink::contract]
-mod governance {
+pub mod governance {
     use ink::prelude::vec::Vec;
     use ink::storage::Mapping;
     use propchain_traits::constants;
     use propchain_traits::errors::*;
+    use super::treasury;
 
     include!("errors.rs");
     include!("types.rs");
@@ -97,6 +118,78 @@ mod governance {
         pub proposal_id: u64,
         #[ink(topic)]
         pub admin: AccountId,
+        pub executed: bool,
+        /// Free-form reason the override was applied (Issue #1125).
+        pub reason: Vec<u8>,
+    }
+
+    /// Emitted when an emergency override is requested but not yet confirmed.
+    #[ink(event)]
+    pub struct EmergencyOverrideRequested {
+        #[ink(topic)]
+        pub proposal_id: u64,
+        #[ink(topic)]
+        pub admin: AccountId,
+        pub execute: bool,
+        pub effective_at: u64,
+        /// Free-form reason attached to the override request (Issue #1125).
+        pub reason: Vec<u8>,
+    }
+
+    /// Emitted when an admin rotation is requested (Issue #1126).
+    #[ink(event)]
+    pub struct AdminRotationRequested {
+        #[ink(topic)]
+        pub old_admin: AccountId,
+        #[ink(topic)]
+        pub new_admin: AccountId,
+        pub effective_at: u32,
+    }
+
+    /// Emitted when a signer delegates their voting power (Issue #1123).
+    #[ink(event)]
+    pub struct Delegated {
+        #[ink(topic)]
+        pub delegator: AccountId,
+        #[ink(topic)]
+        pub delegate: AccountId,
+        pub delegated_at: u64,
+    }
+
+    /// Emitted when a signer terminates their delegation (Issue #1123).
+    #[ink(event)]
+    pub struct Undelegated {
+        #[ink(topic)]
+        pub delegator: AccountId,
+    }
+
+    /// Emitted when the treasury is funded (Issue #1122).
+    #[ink(event)]
+    pub struct TreasuryFunded {
+        #[ink(topic)]
+        pub by: AccountId,
+        pub amount: u128,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when an executed budget proposal disburses funds (Issue #1122).
+    #[ink(event)]
+    pub struct TreasuryReleased {
+        #[ink(topic)]
+        pub proposal_id: u64,
+        #[ink(topic)]
+        pub recipient: AccountId,
+        pub amount: u128,
+        pub at: u64,
+    }
+
+    /// Emitted when the admin updates the treasury spend limit (Issue #1122).
+    #[ink(event)]
+    pub struct TreasurySpendLimitUpdated {
+        pub old_limit: u128,
+        pub new_limit: u128,
+        #[ink(topic)]
+        pub by: AccountId,
     }
 
     /// Emitted when auto-execute is toggled for a proposal.
@@ -136,6 +229,15 @@ mod governance {
         pub proposer: AccountId,
     }
 
+    /// Emitted when a signer registers (or overwrites) their ECDSA public key.
+    #[ink(event)]
+    pub struct PublicKeyRegistered {
+        #[ink(topic)]
+        pub signer: AccountId,
+        pub public_key: [u8; 33],
+        pub timestamp: u64,
+    }
+
     // =========================================================================
     // Storage
     // =========================================================================
@@ -147,6 +249,20 @@ mod governance {
         threshold: u32,
         proposal_counter: u64,
         active_proposal_count: u32,
+        /// Proposals currently in `Approved` (timelock) state.
+        /// Maintained incrementally so `get_analytics` stays O(1) (Issue #972).
+        approved_proposal_count: u64,
+        /// Total proposals that reached `Executed`.
+        executed_proposal_count: u64,
+        /// Total proposals that reached `Rejected`.
+        rejected_proposal_count: u64,
+        /// Total proposals that were cancelled.
+        cancelled_proposal_count: u64,
+        /// Closed proposals that contribute to the participation average
+        /// (`Executed` or `Rejected`), counted exactly once each.
+        closed_participation_count: u64,
+        /// Sum of per-proposal participation bps over all closed proposals.
+        participation_sum_bps: u64,
         proposals: Mapping<u64, GovernanceProposal>,
         votes: Mapping<(u64, AccountId), bool>,
         timelock_blocks: u64,
@@ -161,6 +277,22 @@ mod governance {
         reveal_phase_started: Mapping<u64, bool>,
         /// Reveal phase duration in blocks
         reveal_phase_duration: u64,
+        // ── Discussion Forum (Issue #233) ───────────────────────────────────────
+        /// Comments/discussion for each proposal
+        proposal_comments: Mapping<u64, Vec<DiscussionComment>>,
+        // ── Delegation (Issue #1123) ────────────────────────────────────────────
+        /// Active delegation: delegator -> delegate.
+        delegations: Mapping<AccountId, AccountId>,
+        /// Number of delegators currently delegating to each delegate.
+        delegated_counts: Mapping<AccountId, u32>,
+        // ── Emergency override guardrails (Issue #1125) ─────────────────────────
+        /// Pending (not yet confirmed) emergency overrides awaiting grace.
+        emergency_override_requests: Mapping<u64, EmergencyOverrideRequest>,
+        // ── Treasury (Issue #1122) ──────────────────────────────────────────────
+        /// Governable treasury: holds deposited funds and enforces a spend limit.
+        treasury: treasury::Treasury,
+        /// Requested disbursement per budget proposal: proposal_id -> amount.
+        proposal_payouts: Mapping<u64, u128>,
     }
 
     // =========================================================================
@@ -192,6 +324,12 @@ mod governance {
                 threshold: safe_threshold,
                 proposal_counter: 0,
                 active_proposal_count: 0,
+                approved_proposal_count: 0,
+                executed_proposal_count: 0,
+                rejected_proposal_count: 0,
+                cancelled_proposal_count: 0,
+                closed_participation_count: 0,
+                participation_sum_bps: 0,
                 proposals: Mapping::default(),
                 votes: Mapping::default(),
                 timelock_blocks,
@@ -200,6 +338,12 @@ mod governance {
                 vote_commitments: Mapping::default(),
                 reveal_phase_started: Mapping::default(),
                 reveal_phase_duration: 10_800, // ~18 hours at 6s blocks
+                proposal_comments: Mapping::default(),
+                delegations: Mapping::default(),
+                delegated_counts: Mapping::default(),
+                emergency_override_requests: Mapping::default(),
+                treasury: treasury::Treasury::new(0, 0),
+                proposal_payouts: Mapping::default(),
             }
         }
 
@@ -350,86 +494,110 @@ mod governance {
         }
 
         /// Returns the governance analytics.
+        ///
+        /// All figures are served from counters maintained incrementally at
+        /// each status transition (see `apply_status_transition`), so this is
+        /// O(1) storage reads regardless of how many proposals exist — the
+        /// previous implementation rescanned the entire proposal history on
+        /// every call, which grows without bound (Issue #972).
         #[ink(message)]
         pub fn get_analytics(&self) -> GovernanceAnalytics {
-            let total = self.proposal_counter;
-            let mut executed = 0;
-            let mut rejected = 0;
-            let mut cancelled = 0;
-            let mut active = 0;
-
-            let mut total_participation_bps: u64 = 0;
-            let mut closed_count = 0;
-
-            let signer_count = self.signers.len() as u64;
-
-            for id in 0..total {
-                if let Some(proposal) = self.proposals.get(id) {
-                    match proposal.status {
-                        ProposalStatus::Active => active += 1,
-                        ProposalStatus::Approved => active += 1,
-                        ProposalStatus::Executed => {
-                            executed += 1;
-                            closed_count += 1;
-                            if signer_count > 0 {
-                                let total_votes =
-                                    (proposal.votes_for.saturating_add(proposal.votes_against))
-                                        as u64;
-                                let bps = total_votes.saturating_mul(10_000) / signer_count;
-                                total_participation_bps =
-                                    total_participation_bps.saturating_add(bps);
-                            }
-                        }
-                        ProposalStatus::Rejected => {
-                            rejected += 1;
-                            closed_count += 1;
-                            if signer_count > 0 {
-                                let total_votes =
-                                    (proposal.votes_for.saturating_add(proposal.votes_against))
-                                        as u64;
-                                let bps = total_votes.saturating_mul(10_000) / signer_count;
-                                total_participation_bps =
-                                    total_participation_bps.saturating_add(bps);
-                            }
-                        }
-                        ProposalStatus::Cancelled => {
-                            cancelled += 1;
-                        }
-                        ProposalStatus::Expired => {
-                            closed_count += 1;
-                            if signer_count > 0 {
-                                let total_votes =
-                                    (proposal.votes_for.saturating_add(proposal.votes_against))
-                                        as u64;
-                                let bps = total_votes.saturating_mul(10_000) / signer_count;
-                                total_participation_bps =
-                                    total_participation_bps.saturating_add(bps);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let avg_participation_bps = if closed_count > 0 {
-                (total_participation_bps / closed_count) as u32
+            let avg_participation_bps = if self.closed_participation_count > 0 {
+                (self.participation_sum_bps / self.closed_participation_count) as u32
             } else {
                 0
             };
 
             GovernanceAnalytics {
-                total_proposals: total,
-                executed_proposals: executed,
-                rejected_proposals: rejected,
-                cancelled_proposals: cancelled,
-                active_proposals: active,
+                total_proposals: self.proposal_counter,
+                executed_proposals: self.executed_proposal_count,
+                rejected_proposals: self.rejected_proposal_count,
+                cancelled_proposals: self.cancelled_proposal_count,
+                active_proposals: self.active_proposal_count as u64 + self.approved_proposal_count,
                 avg_participation_bps,
             }
+        }
+
+        /// Move `proposal` into `new_status`, keeping every analytics counter
+        /// consistent without rescanning proposal history (Issue #972).
+        ///
+        /// Handles arbitrary transitions uniformly (including emergency
+        /// overrides of already-rejected proposals): the counter for the old
+        /// status is decremented and the new status incremented. A proposal
+        /// contributes to the participation average exactly once — when it
+        /// first leaves the open set (`Active`/`Approved`) into a closing
+        /// status (`Executed`/`Rejected`), matching the historical behaviour
+        /// of the brute-force scan.
+        fn apply_status_transition(
+            &mut self,
+            proposal: &mut GovernanceProposal,
+            new_status: ProposalStatus,
+        ) {
+            // Decrement the bucket for the current status.
+            match proposal.status {
+                ProposalStatus::Active => {
+                    self.active_proposal_count = self.active_proposal_count.saturating_sub(1);
+                }
+                ProposalStatus::Approved => {
+                    self.approved_proposal_count = self.approved_proposal_count.saturating_sub(1);
+                }
+                ProposalStatus::Executed => {
+                    self.executed_proposal_count = self.executed_proposal_count.saturating_sub(1);
+                }
+                ProposalStatus::Rejected => {
+                    self.rejected_proposal_count = self.rejected_proposal_count.saturating_sub(1);
+                }
+                ProposalStatus::Cancelled => {
+                    self.cancelled_proposal_count = self.cancelled_proposal_count.saturating_sub(1);
+                }
+                ProposalStatus::Expired => {}
+            }
+
+            // Participation bookkeeping: count a closure only when leaving the
+            // open set, so re-opened/closed-again proposals are never double
+            // counted.
+            if !matches!(
+                proposal.status,
+                ProposalStatus::Executed | ProposalStatus::Rejected
+            ) && matches!(
+                new_status,
+                ProposalStatus::Executed | ProposalStatus::Rejected
+            ) {
+                let signer_count = self.signers.len() as u64;
+                if signer_count > 0 {
+                    let total_votes =
+                        (proposal.votes_for.saturating_add(proposal.votes_against)) as u64;
+                    let bps = total_votes.saturating_mul(10_000) / signer_count;
+                    self.participation_sum_bps = self.participation_sum_bps.saturating_add(bps);
+                }
+                self.closed_participation_count = self.closed_participation_count.saturating_add(1);
+            }
+
+            // Increment the bucket for the new status.
+            match new_status {
+                ProposalStatus::Active => {}
+                ProposalStatus::Approved => {
+                    self.approved_proposal_count = self.approved_proposal_count.saturating_add(1);
+                }
+                ProposalStatus::Executed => {
+                    self.executed_proposal_count = self.executed_proposal_count.saturating_add(1);
+                }
+                ProposalStatus::Rejected => {
+                    self.rejected_proposal_count = self.rejected_proposal_count.saturating_add(1);
+                }
+                ProposalStatus::Cancelled => {
+                    self.cancelled_proposal_count = self.cancelled_proposal_count.saturating_add(1);
+                }
+                ProposalStatus::Expired => {}
+            }
+
+            proposal.status = new_status;
         }
 
         /// Returns all comments for a proposal.
         #[ink(message)]
         pub fn get_proposal_comments(&self, proposal_id: u64) -> Vec<DiscussionComment> {
-            self.proposal_comments.get(&proposal_id).unwrap_or_default()
+            self.proposal_comments.get(proposal_id).unwrap_or_default()
         }
 
         /// Returns the participation rate for a specific proposal in basis points.
@@ -449,10 +617,19 @@ mod governance {
         }
 
         /// Casts a vote on an active proposal. Only signers may vote.
+        ///
+        /// Vote weight folds delegation in: a signer with `n` active delegators
+        /// contributes `1 + n` to the tally. Signers with an active delegation
+        /// cannot vote directly — their power is already delegated
+        /// (`Error::StillDelegated`).
         #[ink(message)]
         pub fn vote(&mut self, proposal_id: u64, support: bool) -> Result<(), Error> {
             let caller = self.env().caller();
             self.ensure_signer(caller)?;
+
+            if self.delegations.contains(caller) {
+                return Err(Error::StillDelegated);
+            }
 
             let mut proposal = self
                 .proposals
@@ -468,22 +645,23 @@ mod governance {
             }
 
             self.votes.insert((proposal_id, caller), &support);
+            let weight = self.vote_weight(caller);
             if support {
-                proposal.votes_for = proposal.votes_for.saturating_add(1);
+                proposal.votes_for = proposal.votes_for.saturating_add(weight);
             } else {
-                proposal.votes_against = proposal.votes_against.saturating_add(1);
+                proposal.votes_against = proposal.votes_against.saturating_add(weight);
             }
 
             // Check if threshold reached → move to Approved with timelock
             if proposal.votes_for >= proposal.threshold {
                 let now = self.env().block_number() as u64;
-                proposal.status = ProposalStatus::Approved;
-                if proposal.is_emergency {
-                    proposal.timelock_until = now; // Bypass timelock
+                let timelock = if proposal.is_emergency {
+                    now // Bypass timelock
                 } else {
-                    proposal.timelock_until = now.saturating_add(self.timelock_blocks);
-                }
-                self.active_proposal_count = self.active_proposal_count.saturating_sub(1);
+                    now.saturating_add(self.timelock_blocks)
+                };
+                proposal.timelock_until = timelock;
+                self.apply_status_transition(&mut proposal, ProposalStatus::Approved);
             }
 
             // Check if rejection is certain (remaining votes can't reach threshold)
@@ -491,8 +669,7 @@ mod governance {
             let total_votes = proposal.votes_for.saturating_add(proposal.votes_against);
             let remaining = total_signers.saturating_sub(total_votes);
             if proposal.votes_for.saturating_add(remaining) < proposal.threshold {
-                proposal.status = ProposalStatus::Rejected;
-                self.active_proposal_count = self.active_proposal_count.saturating_sub(1);
+                self.apply_status_transition(&mut proposal, ProposalStatus::Rejected);
                 self.env().emit_event(ProposalRejected { proposal_id });
             }
 
@@ -508,11 +685,19 @@ mod governance {
         }
 
         /// Register an ECDSA public key for cryptographic signature verification.
+        ///
+        /// Emits a `PublicKeyRegistered` event (also on overwrite) so that signer
+        /// key rotations remain observable to auditors and off-chain indexers.
         #[ink(message)]
         pub fn register_public_key(&mut self, public_key: [u8; 33]) -> Result<(), Error> {
             let caller = self.env().caller();
             self.ensure_signer(caller)?;
             self.signer_public_keys.insert(caller, &public_key);
+            self.env().emit_event(PublicKeyRegistered {
+                signer: caller,
+                public_key,
+                timestamp: self.env().block_timestamp(),
+            });
             Ok(())
         }
 
@@ -568,7 +753,12 @@ mod governance {
                 return Err(Error::TimelockActive);
             }
 
-            proposal.status = ProposalStatus::Executed;
+            // Route any treasury payout BEFORE marking the proposal executed,
+            // so a spend-limit or funding denial leaves it still approvable
+            // (Issue #1122).
+            self.release_proposal_funds(proposal_id)?;
+
+            self.apply_status_transition(&mut proposal, ProposalStatus::Executed);
             proposal.executed_at = now;
             self.proposals.insert(proposal_id, &proposal);
 
@@ -654,7 +844,7 @@ mod governance {
 
             // Verify the commitment matches
             let encoded = (proposal_id, caller, support, salt);
-            let expected = self.env().hash_encoded::<ink::scale::Encode>(&encoded);
+            let expected = propchain_traits::crypto::hash_encoded(&encoded);
             if commitment != expected {
                 return Err(Error::Unauthorized);
             }
@@ -687,26 +877,38 @@ mod governance {
                 return Err(Error::Unauthorized);
             }
 
-            if proposal.status == ProposalStatus::Active {
-                self.active_proposal_count = self.active_proposal_count.saturating_sub(1);
-            }
-            proposal.status = ProposalStatus::Cancelled;
+            self.apply_status_transition(&mut proposal, ProposalStatus::Cancelled);
             self.proposals.insert(proposal_id, &proposal);
 
             Ok(())
         }
 
         /// Adds a new signer. Only admin may call.
+        ///
+        /// # Roster freeze policy (Issue #1024)
+        ///
+        /// The signer roster is frozen while any proposal is `Active`. `vote`
+        /// and `get_proposal_participation` read the **live** signer count, so
+        /// changing the roster mid-vote would silently alter a proposal's
+        /// quorum math (a removed signer can shrink `total_signers` and force
+        /// an early rejection; an added signer can keep a doomed proposal
+        /// alive). Admin roster changes are therefore rejected until every
+        /// active proposal has closed; use `emergency_override` for urgent
+        /// cases.
         #[ink(message)]
         pub fn add_signer(&mut self, new_signer: AccountId) -> Result<(), Error> {
             self.ensure_admin()?;
+
+            if self.active_proposal_count > 0 {
+                return Err(Error::SignerChangesLocked);
+            }
 
             if self.signers.contains(&new_signer) {
                 return Err(Error::SignerExists);
             }
 
             if self.signers.len() as u32 >= constants::GOVERNANCE_MAX_SIGNERS {
-                return Err(Error::MaxProposals);
+                return Err(Error::MaxSigners);
             }
 
             self.signers.push(new_signer);
@@ -720,9 +922,19 @@ mod governance {
         }
 
         /// Removes a signer. Only admin may call.
+        ///
+        /// # Roster freeze policy (Issue #1024)
+        ///
+        /// Same freeze as `add_signer`: the roster cannot change while any
+        /// proposal is `Active`, so a proposal's pass/reject outcome never
+        /// depends on when the admin happened to edit the signer set.
         #[ink(message)]
         pub fn remove_signer(&mut self, signer: AccountId) -> Result<(), Error> {
             self.ensure_admin()?;
+
+            if self.active_proposal_count > 0 {
+                return Err(Error::SignerChangesLocked);
+            }
 
             if self.signers.len() as u32 <= constants::GOVERNANCE_MIN_SIGNERS {
                 return Err(Error::MinSigners);
@@ -775,12 +987,94 @@ mod governance {
             Ok(())
         }
 
-        /// Emergency override: admin can force-execute or reject a proposal.
+        // ----- Delegation (Issue #1123) -----
+
+        /// Delegates the caller's voting power to `delegate`.
+        ///
+        /// Backed by a Mapping registry (`delegations`/`delegated_counts`), so
+        /// lookups are O(1) instead of the orphaned Vec-linear `delegation.rs`.
+        /// Delegators may not vote directly while a delegation is active
+        /// (`Error::StillDelegated`). Delegating again simply repoints the
+        /// delegation (and decrements the previous delegate's count).
         #[ink(message)]
-        pub fn emergency_override(&mut self, proposal_id: u64, execute: bool) -> Result<(), Error> {
+        pub fn delegate_to(&mut self, delegate: AccountId) -> Result<(), Error> {
+            let caller = self.env().caller();
+            self.ensure_signer(caller)?;
+            self.ensure_signer(delegate)?;
+            if delegate == caller {
+                return Err(Error::InvalidDelegationTarget);
+            }
+
+            if let Some(previous) = self.delegations.get(caller) {
+                if previous == delegate {
+                    return Ok(()); // idempotent
+                }
+                self.decrement_delegation(previous);
+            }
+
+            self.delegations.insert(caller, &delegate);
+            let count = self.delegated_counts.get(delegate).unwrap_or(0);
+            self.delegated_counts
+                .insert(delegate, &count.saturating_add(1));
+
+            self.env().emit_event(Delegated {
+                delegator: caller,
+                delegate,
+                delegated_at: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Terminates the caller's active delegation, dropping their power back
+        /// to the delegate's tally.
+        #[ink(message)]
+        pub fn undelegate(&mut self) -> Result<(), Error> {
+            let caller = self.env().caller();
+            self.ensure_signer(caller)?;
+
+            let delegate = self
+                .delegations
+                .get(caller)
+                .ok_or(Error::ProposalNotFound)?;
+            self.delegations.remove(caller);
+            self.decrement_delegation(delegate);
+
+            self.env().emit_event(Undelegated { delegator: caller });
+
+            Ok(())
+        }
+
+        /// Returns the account the caller has delegated to, if any.
+        #[ink(message)]
+        pub fn get_delegate_of(&self, delegator: AccountId) -> Option<AccountId> {
+            self.delegations.get(delegator)
+        }
+
+        /// Returns the number of delegators currently delegating to `delegate`.
+        #[ink(message)]
+        pub fn get_delegated_count(&self, delegate: AccountId) -> u32 {
+            self.delegated_counts.get(delegate).unwrap_or(0)
+        }
+
+        /// Requests an emergency override of a proposal (Issue #1125).
+        ///
+        /// Two-step flow: this message only records a pending override request
+        /// with a grace period; nothing is finalised until the admin calls
+        /// `confirm_emergency_override` after `effective_at` (or cancels it
+        /// with `cancel_emergency_override`). This gives the signer set a
+        /// recovery window, mirroring the admin-rotation cooldown, so a single
+        /// admin key cannot silently railroad a proposal in one call.
+        #[ink(message)]
+        pub fn emergency_override(
+            &mut self,
+            proposal_id: u64,
+            execute: bool,
+            reason: Vec<u8>,
+        ) -> Result<(), Error> {
             self.ensure_admin()?;
 
-            let mut proposal = self
+            let proposal = self
                 .proposals
                 .get(proposal_id)
                 .ok_or(Error::ProposalNotFound)?;
@@ -791,32 +1085,114 @@ mod governance {
                 return Err(Error::ProposalClosed);
             }
 
-            if proposal.status == ProposalStatus::Active {
-                self.active_proposal_count = self.active_proposal_count.saturating_sub(1);
-            }
-
+            // A new request overwrites any pending one, restarting the grace
+            // window (admin refreshes the notice period).
             let now = self.env().block_number() as u64;
-            if execute {
-                proposal.status = ProposalStatus::Executed;
-                proposal.executed_at = now;
-            } else {
-                proposal.status = ProposalStatus::Rejected;
-            }
+            let effective_at = now.saturating_add(
+                propchain_traits::constants::GOVERNANCE_EMERGENCY_OVERRIDE_GRACE_BLOCKS,
+            );
+            self.emergency_override_requests.insert(
+                proposal_id,
+                &EmergencyOverrideRequest {
+                    requested_at: now,
+                    effective_at,
+                    execute,
+                    reason: reason.clone(),
+                },
+            );
 
-            self.proposals.insert(proposal_id, &proposal);
-
-            self.env().emit_event(EmergencyOverrideUsed {
+            self.env().emit_event(EmergencyOverrideRequested {
                 proposal_id,
                 admin: self.env().caller(),
+                execute,
+                effective_at,
+                reason,
             });
 
             Ok(())
         }
 
+        /// Applies a pending emergency override after its grace period elapsed.
+        #[ink(message)]
+        pub fn confirm_emergency_override(&mut self, proposal_id: u64) -> Result<(), Error> {
+            self.ensure_admin()?;
+
+            let request = self
+                .emergency_override_requests
+                .get(proposal_id)
+                .ok_or(Error::ProposalNotFound)?;
+
+            let now = self.env().block_number() as u64;
+            if now < request.effective_at {
+                return Err(Error::TimelockActive);
+            }
+
+            let mut proposal = self
+                .proposals
+                .get(proposal_id)
+                .ok_or(Error::ProposalNotFound)?;
+            if proposal.status == ProposalStatus::Executed
+                || proposal.status == ProposalStatus::Cancelled
+            {
+                self.emergency_override_requests.remove(proposal_id);
+                return Err(Error::ProposalClosed);
+            }
+
+            if request.execute {
+            if execute {
+                // Force-execution disburses any budget payout too; a denial
+                // (spend limit / funds) aborts the override (Issue #1122).
+                self.release_proposal_funds(proposal_id)?;
+                self.apply_status_transition(&mut proposal, ProposalStatus::Executed);
+                proposal.executed_at = now;
+            } else {
+                self.apply_status_transition(&mut proposal, ProposalStatus::Rejected);
+            }
+            self.proposals.insert(proposal_id, &proposal);
+            self.emergency_override_requests.remove(proposal_id);
+
+            self.env().emit_event(EmergencyOverrideUsed {
+                proposal_id,
+                admin: self.env().caller(),
+                executed: request.execute,
+                reason: request.reason,
+            });
+
+            Ok(())
+        }
+
+        /// Cancels a pending (not yet confirmed) emergency override.
+        #[ink(message)]
+        pub fn cancel_emergency_override(&mut self, proposal_id: u64) -> Result<(), Error> {
+            self.ensure_admin()?;
+
+            self.emergency_override_requests
+                .get(proposal_id)
+                .ok_or(Error::ProposalNotFound)?;
+            self.emergency_override_requests.remove(proposal_id);
+            Ok(())
+        }
+
+        /// Returns the pending emergency override request for a proposal, if any.
+        #[ink(message)]
+        pub fn get_emergency_override_request(
+            &self,
+            proposal_id: u64,
+        ) -> Option<EmergencyOverrideRequest> {
+            self.emergency_override_requests.get(proposal_id)
+        }
+
         /// Request a two-step admin rotation with cooldown.
+        ///
+        /// Rejects rot[at]ing to the current admin or the zero address
+        /// (`Error::InvalidRotationTarget`) and emits `AdminRotationRequested`
+        /// so a staged takeover is observable to off-chain monitors.
         #[ink(message)]
         pub fn request_admin_rotation(&mut self, new_admin: AccountId) -> Result<(), Error> {
             self.ensure_admin()?;
+            if new_admin == self.admin || new_admin == AccountId::from([0u8; 32]) {
+                return Err(Error::InvalidRotationTarget);
+            }
             let caller = self.env().caller();
             let block = self.env().block_number();
             let effective_at =
@@ -828,6 +1204,12 @@ mod governance {
                 requested_at: block,
                 effective_at,
                 confirmed: false,
+            });
+
+            self.env().emit_event(AdminRotationRequested {
+                old_admin: caller,
+                new_admin,
+                effective_at,
             });
 
             Ok(())
@@ -880,6 +1262,117 @@ mod governance {
             Ok(())
         }
 
+        // ----- Treasury (Issue #1122) -----
+
+        /// Funds the governance treasury with the value attached to the call.
+        ///
+        /// Payable; the attached value must be non-zero (`Error::InvalidAmount`
+        /// otherwise). Disbursements are driven by executed budget proposals
+        /// and bounded by the spend limit.
+        #[ink(message, payable)]
+        pub fn fund_treasury(&mut self) -> Result<u128, Error> {
+            let amount = self.env().transferred_value();
+            if amount == 0 {
+                return Err(Error::InvalidAmount);
+            }
+            self.treasury.deposit(amount);
+            self.env().emit_event(TreasuryFunded {
+                by: self.env().caller(),
+                amount,
+                timestamp: self.env().block_timestamp(),
+            });
+            Ok(self.treasury.balance())
+        }
+
+        /// Sets the maximum amount a single executed budget proposal may release.
+        /// Admin only (Issue #1122).
+        #[ink(message)]
+        pub fn set_treasury_spend_limit(&mut self, new_limit: u128) -> Result<(), Error> {
+            self.ensure_admin()?;
+            let old_limit = self.treasury.spend_limit();
+            self.treasury.set_spend_limit(new_limit);
+            self.env().emit_event(TreasurySpendLimitUpdated {
+                old_limit,
+                new_limit,
+                by: self.env().caller(),
+            });
+            Ok(())
+        }
+
+        /// Creates a budget proposal requesting `amount` for `target`.
+        ///
+        /// Signers only; `amount` must be non-zero. On execution the amount is
+        /// released from the treasury to `target` (bounded by the spend limit).
+        #[ink(message)]
+        pub fn create_budget_proposal(
+            &mut self,
+            description_hash: Hash,
+            target: AccountId,
+            amount: u128,
+        ) -> Result<u64, Error> {
+            let caller = self.env().caller();
+            self.ensure_signer(caller)?;
+
+            if amount == 0 {
+                return Err(Error::InvalidAmount);
+            }
+
+            if self.active_proposal_count >= constants::GOVERNANCE_MAX_ACTIVE_PROPOSALS {
+                return Err(Error::MaxProposals);
+            }
+
+            let proposal_id = self.proposal_counter;
+            self.proposal_counter = self.proposal_counter.saturating_add(1);
+            let now = self.env().block_number() as u64;
+
+            let proposal = GovernanceProposal {
+                id: proposal_id,
+                proposer: caller,
+                description_hash,
+                action_type: GovernanceAction::BudgetSpend,
+                target: Some(target),
+                threshold: self.threshold,
+                votes_for: 0,
+                votes_against: 0,
+                status: ProposalStatus::Active,
+                created_at: now,
+                executed_at: 0,
+                timelock_until: 0,
+                is_emergency: false,
+            };
+
+            self.proposals.insert(proposal_id, &proposal);
+            self.proposal_payouts.insert(proposal_id, &amount);
+            self.active_proposal_count = self.active_proposal_count.saturating_add(1);
+
+            self.env().emit_event(ProposalCreated {
+                proposal_id,
+                proposer: caller,
+                action_type: GovernanceAction::BudgetSpend,
+                threshold: self.threshold,
+            });
+
+            Ok(proposal_id)
+        }
+
+        /// Returns the treasury balance (Issue #1122).
+        #[ink(message)]
+        pub fn get_treasury_balance(&self) -> u128 {
+            self.treasury.balance()
+        }
+
+        /// Returns the treasury spend limit (Issue #1122).
+        #[ink(message)]
+        pub fn get_treasury_spend_limit(&self) -> u128 {
+            self.treasury.spend_limit()
+        }
+
+        /// Returns the requested payout for a budget proposal, if any.
+        #[ink(message)]
+        pub fn get_proposal_payout(&self, proposal_id: u64) -> Option<u128> {
+            self.proposal_payouts.get(proposal_id)
+        }
+
         // ----- Internal helpers -----
 
         fn ensure_admin(&self) -> Result<(), Error> {
@@ -893,6 +1386,63 @@ mod governance {
             if !self.signers.contains(&account) {
                 return Err(Error::NotASigner);
             }
+            Ok(())
+        }
+
+        /// Voting weight of `voter`: base 1 plus the number of active delegators.
+        fn vote_weight(&self, voter: AccountId) -> u32 {
+            1u32.saturating_add(self.delegated_counts.get(voter).unwrap_or(0))
+        }
+
+        /// Decrements (and possibly clears) the delegation count for `delegate`.
+        fn decrement_delegation(&mut self, delegate: AccountId) {
+            let count = self.delegated_counts.get(delegate).unwrap_or(0);
+            if count <= 1 {
+                self.delegated_counts.remove(delegate);
+            } else {
+                self.delegated_counts.insert(delegate, &(count - 1));
+            }
+        /// Maps a standalone `TreasuryError` onto the contract error surface.
+        fn map_treasury_error(e: treasury::TreasuryError) -> Error {
+            match e {
+                treasury::TreasuryError::NotApproved => Error::ProposalClosed,
+                treasury::TreasuryError::ExceedsSpendLimit => Error::ExceedsSpendLimit,
+                treasury::TreasuryError::InsufficientFunds => Error::InsufficientTreasuryFunds,
+            }
+        }
+
+        /// Disburses a budget proposal's payout (Issue #1122).
+        ///
+        /// No-op for proposals without a payout. Feasibility is checked
+        /// against the spend limit and balance *before* the native transfer,
+        /// so a denial leaves the ledger and the proposal untouched.
+        fn release_proposal_funds(&mut self, proposal_id: u64) -> Result<(), Error> {
+            let payout = match self.proposal_payouts.get(proposal_id) {
+                Some(p) if p > 0 => p,
+                _ => return Ok(()),
+            };
+            let proposal = self
+                .proposals
+                .get(proposal_id)
+                .ok_or(Error::ProposalNotFound)?;
+            let target = proposal.target.ok_or(Error::ProposalNotFound)?;
+
+            self.treasury
+                .can_release(true, payout)
+                .map_err(Self::map_treasury_error)?;
+            if self.env().transfer(target, payout).is_err() {
+                return Err(Error::TransferFailed);
+            }
+            self.treasury
+                .release(true, payout)
+                .map_err(Self::map_treasury_error)?;
+
+            self.env().emit_event(TreasuryReleased {
+                proposal_id,
+                recipient: target,
+                amount: payout,
+                at: self.env().block_timestamp(),
+            });
             Ok(())
         }
 
@@ -916,23 +1466,28 @@ mod governance {
                 return Err(Error::AlreadyVoted);
             }
 
+            if self.delegations.contains(caller) {
+                return Err(Error::StillDelegated);
+            }
+
             self.votes.insert((proposal_id, caller), &support);
+            let weight = self.vote_weight(caller);
             if support {
-                proposal.votes_for = proposal.votes_for.saturating_add(1);
+                proposal.votes_for = proposal.votes_for.saturating_add(weight);
             } else {
-                proposal.votes_against = proposal.votes_against.saturating_add(1);
+                proposal.votes_against = proposal.votes_against.saturating_add(weight);
             }
 
             // Check if threshold reached → move to Approved with timelock
             if proposal.votes_for >= proposal.threshold {
                 let now = self.env().block_number() as u64;
-                proposal.status = ProposalStatus::Approved;
-                if proposal.is_emergency {
-                    proposal.timelock_until = now;
+                let timelock = if proposal.is_emergency {
+                    now
                 } else {
-                    proposal.timelock_until = now.saturating_add(self.timelock_blocks);
-                }
-                self.active_proposal_count = self.active_proposal_count.saturating_sub(1);
+                    now.saturating_add(self.timelock_blocks)
+                };
+                proposal.timelock_until = timelock;
+                self.apply_status_transition(&mut proposal, ProposalStatus::Approved);
             }
 
             // Check if rejection is certain
@@ -940,8 +1495,7 @@ mod governance {
             let total_votes = proposal.votes_for.saturating_add(proposal.votes_against);
             let remaining = total_signers.saturating_sub(total_votes);
             if proposal.votes_for.saturating_add(remaining) < proposal.threshold {
-                proposal.status = ProposalStatus::Rejected;
-                self.active_proposal_count = self.active_proposal_count.saturating_sub(1);
+                self.apply_status_transition(&mut proposal, ProposalStatus::Rejected);
                 self.env().emit_event(ProposalRejected { proposal_id });
             }
 

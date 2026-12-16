@@ -1,8 +1,8 @@
-# Rust configuration
-# This file contains configuration for the Rust toolchain and workspace
-
+# Pins the nightly toolchain so that `format_macro_matchers` and other
+# nightly-only rustfmt options work consistently across all contributors
+# and in CI.  The `rustfmt` component is listed explicitly so that
+# `cargo fmt` resolves to the nightly formatter regardless of any system
+# default.
 [toolchain]
-channel = "stable"
-components = ["rustfmt", "clippy", "rust-src"]
-targets = ["wasm32-unknown-unknown"]
-profile = "default"
+channel = "nightly"
+components = ["rustfmt", "clippy"]

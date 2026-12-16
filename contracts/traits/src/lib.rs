@@ -1,22 +1,31 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std)]
 
 // =========================================================================
 // Existing modules
 // =========================================================================
 pub mod access_control;
+pub mod bulk_remove;
+pub mod cache;
 pub mod constants;
 pub mod crypto;
 pub mod di;
 pub mod errors;
 pub mod randomness;
 pub mod reentrancy_guard;
+pub mod yield_position;
 
+pub mod types;
 pub use access_control::*;
 pub use crypto::*;
 pub use di::*;
 pub use reentrancy_guard::*;
+pub use types::*;
 pub mod i18n;
 pub mod monitoring;
+pub mod property_token_metadata;
+
+pub use property_token_metadata::*;
 
 // =========================================================================
 // New domain-specific modules (Issue #101)
@@ -35,23 +44,20 @@ pub mod property;
 // =========================================================================
 
 // Original re-exports
-pub use errors::*;
-pub use i18n::*;
-pub use monitoring::*;
-
 // Re-export all new module contents at the crate root so that
 // existing `use propchain_traits::*` continues to resolve every type.
 pub use bridge::*;
-pub use dex::*;
-pub use oracle::*;
-pub use property::*;
-
 // Re-export compliance and fee module contents (types are defined in those modules)
 pub use compliance::*;
+pub use dex::*;
+pub use errors::*;
 pub use event_bus::*;
 pub use fee::*;
+pub use i18n::*;
+pub use monitoring::*;
 pub use multicall::*;
-
+pub use oracle::*;
+pub use property::*;
 #[cfg(not(feature = "std"))]
 use scale_info::prelude::vec::Vec;
 
@@ -375,9 +381,6 @@ pub struct BridgeConfig {
     pub gas_limit_per_bridge: u64,
     pub emergency_pause: bool,
     pub metadata_preservation: bool,
-    pub rate_limit_enabled: bool,
-    pub max_requests_per_day: u64,
-    pub max_value_per_day: u128,
 }
 
 /// Chain-specific bridge information
@@ -397,8 +400,24 @@ pub struct ChainBridgeInfo {
     pub chain_daily_limit: u128,
 }
 
-// =============================================================================
-// Structured Logging (Issue #107)
+/// Event emitted when an operator is caught double-signing or equivocating
+#[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
+#[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+pub struct Equivocation {
+    pub operator: AccountId,
+    pub contract_type: ContractType,
+    pub evidence: Vec<u8>,
+}
+
+/// The type of contract where the equivocation occurred
+#[derive(Debug, Clone, Copy, PartialEq, Eq, scale::Encode, scale::Decode)]
+#[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+pub enum ContractType {
+    Staking,
+    Oracle,
+}
+
+// =============================================================================// Structured Logging (Issue #107)
 // =============================================================================
 
 /// Log severity levels for classifying contract events.
@@ -510,3 +529,9 @@ pub enum SecurityEventType {
     /// Cryptographic operations: hashing, signature verification, key rotation
     Cryptographic,
 }
+
+pub mod admin_multisig;
+pub use admin_multisig::*;
+
+pub mod eip712_permit;
+pub use eip712_permit::*;

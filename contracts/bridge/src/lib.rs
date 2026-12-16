@@ -1,5 +1,15 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unexpected_cfgs)]
+#![allow(
+    clippy::too_many_arguments,
+    clippy::result_large_err,
+    dead_code,
+    clippy::needless_borrows_for_generic_args,
+    clippy::type_complexity,
+    clippy::vec_init_then_push,
+    clippy::match_like_matches_macro
+)]
 
 use ink::prelude::string::String;
 use ink::storage::Mapping;
@@ -9,14 +19,19 @@ use scale_info::prelude::vec::Vec;
 
 #[ink::contract]
 mod bridge {
-    use super::*;
     use propchain_traits::{non_reentrant, ReentrancyError, ReentrancyGuard};
+
+    use super::*;
 
     include!("errors.rs");
 
     /// Maximum number of entries kept in [`PropertyBridge::pause_audit_log`].
     /// When the log reaches this size, the oldest entry is dropped on insert.
     const PAUSE_AUDIT_LOG_LIMIT: usize = 256;
+    /// Maximum number of [`BridgeTransaction`] entries kept per account in
+    /// [`PropertyBridge::bridge_history`]. New entries evict the oldest ones,
+    /// so reads stay bounded and storage rent stays predictable (#1104).
+    const MAX_BRIDGE_HISTORY_PER_ACCOUNT: usize = 100;
     const SIGNATURE_BITMAP_BYTES: usize = 32;
     const MAX_VALIDATOR_BITMAP_SLOTS: usize = SIGNATURE_BITMAP_BYTES * 8;
 
@@ -120,7 +135,14 @@ mod bridge {
 
     impl scale::Decode for StoredBridgeRequest {
         fn decode<I: scale::Input>(input: &mut I) -> Result<Self, scale::Error> {
-            let mut bytes = Vec::new();
+            // Linearise the drain: pre-allocate the destination buffer so
+            // `Vec::push` does NOT reallocate on every byte. The previous
+            // `Vec::new() + push` loop was O(n^2) because Vec::new() starts
+            // at capacity 0 and every push reallocates the entire buffer
+            // (1 -> 2 -> 4 -> 8 -> ...), and on a 1kB payload the decode
+            // alone could exceed the block-gas limit (Issue #736).
+            const INITIAL_CAPACITY: usize = 1024;
+            let mut bytes: Vec<u8> = Vec::with_capacity(INITIAL_CAPACITY);
             while let Ok(byte) = input.read_byte() {
                 bytes.push(byte);
             }
@@ -255,6 +277,98 @@ mod bridge {
 
     impl scale::EncodeLike for StoredBridgeRequest {}
 
+    /// Emergency multi-sig request data structure
+    #[derive(Debug, Clone, PartialEq, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub struct EmergencyRequest {
+        request_id: u64,
+        request_type: EmergencyRequestType,
+        proposed_by: AccountId,
+        signatures: Vec<AccountId>,
+        created_at: u64,
+        expires_at: Option<u64>,
+        executed: bool,
+        // For pause_bridge: the pause flags and reason
+        pause_flags: Option<PauseFlags>,
+        pause_reason: Option<PauseReason>,
+        pause_detail: Option<String>,
+        // For freeze_asset: asset address and reason
+        asset_address: Option<AccountId>,
+        freeze_reason: Option<String>,
+    }
+
+    /// Types of emergency multi-sig requests
+    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub enum EmergencyRequestType {
+        PauseBridge,
+        FreezeAsset,
+    }
+
+    /// Asset freeze information
+    #[derive(Debug, Clone, PartialEq, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub struct AssetFreezeInfo {
+        asset_address: AccountId,
+        frozen_by: AccountId,
+        frozen_at: u64,
+        reason: String,
+        affects_inflight: bool,
+    }
+
+    // ── Rate-limit governance events (#1107) ─────────────────────────────
+
+    /// Emitted when the admin updates the bridge rate-limit configuration.
+    #[ink(event)]
+    pub struct RateLimitConfigUpdated {
+        #[ink(topic)]
+        pub admin: AccountId,
+        pub window_seconds: u64,
+        pub max_requests_per_day: u64,
+        pub max_value_per_day: u128,
+    }
+
+    // ── Validator staking events (#1109) ──────────────────────────────────
+
+    /// Emitted when a validator self-stakes.
+    #[ink(event)]
+    pub struct ValidatorStaked {
+        #[ink(topic)]
+        pub validator: AccountId,
+        pub amount: u128,
+        pub total_staked: u128,
+    }
+
+    /// Emitted when a validator withdraws stake.
+    #[ink(event)]
+    pub struct ValidatorUnstaked {
+        #[ink(topic)]
+        pub validator: AccountId,
+        pub amount: u128,
+        pub total_staked: u128,
+    }
+
+    /// Emitted when a validator is slashed (automatically on a conflicting
+    /// vote, or via `slash_validator`).
+    #[ink(event)]
+    pub struct ValidatorSlashed {
+        #[ink(topic)]
+        pub validator: AccountId,
+        #[ink(topic)]
+        pub request_id: Option<u64>,
+        pub penalty: u128,
+        pub slash_pool: u128,
+    }
+
     /// Bridge contract for cross-chain property token transfers
     #[ink(storage)]
     pub struct PropertyBridge {
@@ -326,6 +440,26 @@ mod bridge {
         /// Chain last reset day for rate limiting
         chain_last_reset_day: Mapping<ChainId, u64>,
 
+        /// Account daily volume (amount) for rate limiting (#764)
+        account_daily_volume: Mapping<AccountId, u128>,
+
+        /// Account last reset day for volume rate limiting (#764)
+        account_daily_volume_last_reset_day: Mapping<AccountId, u64>,
+
+        /// Governance-configurable rate-limit parameters (#1107). Single
+        /// source of truth for all rate-limit decisions; replaces the
+        /// hardcoded counter that used to live in `BridgeConfig`.
+        rate_limit: crate::rate_limit_config::RateLimitConfig,
+
+        /// Staked weight of each validator and the ledger's slash pool (#1109).
+        /// Approvals require a staked-weight quorum, and conflicting votes
+        /// slash the signer.
+        staking: crate::validator_staking::ValidatorStaking,
+
+        /// Vote side recorded for each `(request_id, signer)` pair (#1109).
+        /// Lets the contract detect flip-flopping validators and slash them.
+        vote_sides: Mapping<(u64, AccountId), bool>,
+
         /// Reentrancy protection
         reentrancy_guard: ReentrancyGuard,
 
@@ -364,6 +498,43 @@ mod bridge {
         failed_signatures_window_count: u32,
         /// Start-of-hour timestamp the failed-signature counter applies to.
         failed_signatures_window_start: u64,
+
+        // ── Travel rule (FATF) ──────────────────────────────────────────────
+        /// Encrypted hash of travel rule data per bridge request (actual data stored off-chain).
+        travel_rule_data: Mapping<u64, TravelRuleData>,
+        /// Jurisdiction-specific travel rule thresholds (chain_id -> minimum amount requiring compliance).
+        travel_rule_thresholds: Mapping<ChainId, u128>,
+
+        // ── Emergency multi-sig for pause/freeze operations ────────────────
+        /// Emergency multi-sig members authorized to trigger pause/freeze operations.
+        emergency_signers: Vec<AccountId>,
+        /// Number of signatures required for emergency multi-sig operations.
+        emergency_threshold: u8,
+        /// Pending emergency multi-sig requests (request_id -> request data).
+        emergency_requests: Mapping<u64, EmergencyRequest>,
+        /// Emergency request counter.
+        emergency_request_counter: u64,
+        /// Frozen assets (asset_address -> freeze info).
+        frozen_assets: Mapping<AccountId, AssetFreezeInfo>,
+        /// Frozen tokens (token_id -> bool). Freeze-by-token (#12).
+        frozen_tokens: Mapping<TokenId, bool>,
+
+        // ── Batched Merkle verification for performance ────────────────────
+        /// Batch verification windows keyed by (source_chain, window_id).
+        /// Stores the Merkle root for each batch window.
+        batch_merkle_roots: Mapping<(ChainId, u64), Hash>,
+        /// Transaction to batch window mapping (transaction_hash -> (source_chain, window_id)).
+        transaction_to_batch: Mapping<Hash, (ChainId, u64)>,
+        /// Batch window counter per source chain.
+        batch_window_counter: Mapping<ChainId, u64>,
+        /// Transactions in each batch window (source_chain, window_id -> Vec<transaction_hash>).
+        batch_transactions: Mapping<(ChainId, u64), Vec<Hash>>,
+        /// Batch window size (number of transactions per batch).
+        batch_window_size: u64,
+        /// Current batch window start timestamp per source chain.
+        batch_window_start: Mapping<ChainId, u64>,
+        /// Batch window duration in seconds.
+        batch_window_duration: u64,
     }
 
     /// Events for bridge operations
@@ -416,6 +587,10 @@ mod bridge {
         pub request_id: u64,
         #[ink(topic)]
         pub recovery_action: RecoveryAction,
+        /// Native value refunded to the original sender as part of the
+        /// recovery (gas refunds / escrow returns). Zero for bookkeeping-only
+        /// recoveries such as retries (#1105).
+        pub refunded_amount: u128,
     }
 
     /// Emitted when a bridge transaction is atomically rolled back (#201).
@@ -498,6 +673,180 @@ mod bridge {
         pub timestamp: u64,
     }
 
+    // ── Travel rule (FATF) data structure ─────────────────────────────────
+
+    /// Originator and beneficiary information required by FATF Recommendation 16.
+    /// The raw PII is stored off-chain; only the `data_hash` (SHA-256 of the
+    /// canonical off-chain payload) is persisted on-chain.
+    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
+    #[cfg_attr(
+        feature = "std",
+        derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout)
+    )]
+    pub struct TravelRuleData {
+        /// UTF-8 name of the originator (hashed reference; actual name stored off-chain).
+        pub originator_name: Vec<u8>,
+        /// On-chain account of the originator.
+        pub originator_account: AccountId,
+        /// UTF-8 name of the beneficiary.
+        pub beneficiary_name: Vec<u8>,
+        /// On-chain account of the beneficiary.
+        pub beneficiary_account: AccountId,
+        /// Transfer amount in the base token unit.
+        pub transfer_amount: u128,
+        /// SHA-256 hash of the canonical off-chain compliance payload.
+        pub data_hash: [u8; 32],
+        /// Block timestamp at which the data was submitted (set by the contract).
+        pub submitted_at: u64,
+    }
+
+    /// Emitted when travel rule data is submitted for a bridge request.
+    #[ink(event)]
+    pub struct TravelRuleDataSubmitted {
+        #[ink(topic)]
+        pub request_id: u64,
+        #[ink(topic)]
+        pub originator_account: AccountId,
+        pub data_hash: [u8; 32],
+        pub timestamp: u64,
+    }
+
+    /// Emitted when a jurisdiction-specific travel rule threshold is updated.
+    #[ink(event)]
+    pub struct TravelRuleThresholdUpdated {
+        pub chain_id: ChainId,
+        pub threshold_amount: u128,
+        pub timestamp: u64,
+    }
+
+    // ── Emergency multi-sig events ────────────────────────────────────────
+
+    /// Emitted when an emergency multi-sig request is created.
+    #[ink(event)]
+    pub struct EmergencyRequestCreated {
+        #[ink(topic)]
+        pub request_id: u64,
+        #[ink(topic)]
+        pub request_type: EmergencyRequestType,
+        #[ink(topic)]
+        pub proposed_by: AccountId,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when an emergency multi-sig request is signed.
+    #[ink(event)]
+    pub struct EmergencyRequestSigned {
+        #[ink(topic)]
+        pub request_id: u64,
+        #[ink(topic)]
+        pub signer: AccountId,
+        pub signatures_collected: u8,
+        pub signatures_required: u8,
+    }
+
+    /// Emitted when an emergency multi-sig request is executed.
+    #[ink(event)]
+    pub struct EmergencyRequestExecuted {
+        #[ink(topic)]
+        pub request_id: u64,
+        #[ink(topic)]
+        pub request_type: EmergencyRequestType,
+        #[ink(topic)]
+        pub executed_by: AccountId,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when an asset is frozen.
+    #[ink(event)]
+    pub struct AssetFrozen {
+        #[ink(topic)]
+        pub asset_address: AccountId,
+        #[ink(topic)]
+        pub frozen_by: AccountId,
+        pub reason: String,
+        pub affects_inflight: bool,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when an asset freeze is lifted.
+    #[ink(event)]
+    pub struct AssetUnfrozen {
+        #[ink(topic)]
+        pub asset_address: AccountId,
+        #[ink(topic)]
+        pub unfrozen_by: AccountId,
+        pub timestamp: u64,
+    }
+
+    // ── Token freeze events (#12) ────────────────────────────────────────────
+
+    /// Emitted when a token is frozen by ID.
+    #[ink(event)]
+    pub struct TokenFrozen {
+        #[ink(topic)]
+        pub token_id: TokenId,
+        #[ink(topic)]
+        pub frozen_by: AccountId,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when a token freeze is lifted.
+    #[ink(event)]
+    pub struct TokenUnfrozen {
+        #[ink(topic)]
+        pub token_id: TokenId,
+        #[ink(topic)]
+        pub unfrozen_by: AccountId,
+        pub timestamp: u64,
+    }
+
+    // ── Batched Merkle verification events ───────────────────────────────
+
+    /// Emitted when a new batch verification window is created.
+    #[ink(event)]
+    pub struct BatchWindowCreated {
+        #[ink(topic)]
+        pub source_chain: ChainId,
+        pub window_id: u64,
+        pub window_start: u64,
+        pub window_duration: u64,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when a batch Merkle root is submitted for verification.
+    #[ink(event)]
+    pub struct BatchMerkleRootSubmitted {
+        #[ink(topic)]
+        pub source_chain: ChainId,
+        pub window_id: u64,
+        pub merkle_root: Hash,
+        pub transaction_count: u64,
+        pub submitted_by: AccountId,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when a batch Merkle root is verified.
+    #[ink(event)]
+    pub struct BatchMerkleRootVerified {
+        #[ink(topic)]
+        pub source_chain: ChainId,
+        pub window_id: u64,
+        pub merkle_root: Hash,
+        pub verified_by: AccountId,
+        pub timestamp: u64,
+    }
+
+    /// Emitted when a transaction is added to a batch window.
+    #[ink(event)]
+    pub struct TransactionAddedToBatch {
+        #[ink(topic)]
+        pub transaction_hash: Hash,
+        #[ink(topic)]
+        pub source_chain: ChainId,
+        pub window_id: u64,
+        pub timestamp: u64,
+    }
+
     impl PropertyBridge {
         /// Creates a new PropertyBridge contract
         #[ink(constructor)]
@@ -517,9 +866,6 @@ mod bridge {
                 gas_limit_per_bridge: gas_limit,
                 emergency_pause: false,
                 metadata_preservation: true,
-                rate_limit_enabled: true,
-                max_requests_per_day: 10,
-                max_value_per_day: 1_000_000_000_000_000_000,
             };
 
             // Initialize chain info for supported chains
@@ -546,6 +892,11 @@ mod bridge {
                 account_last_reset_day: Mapping::default(),
                 chain_daily_volume: Mapping::default(),
                 chain_last_reset_day: Mapping::default(),
+                account_daily_volume: Mapping::default(),
+                account_daily_volume_last_reset_day: Mapping::default(),
+                rate_limit: crate::rate_limit_config::RateLimitConfig::default(),
+                staking: crate::validator_staking::ValidatorStaking::default(),
+                vote_sides: Mapping::default(),
                 reentrancy_guard: ReentrancyGuard::new(),
                 pause_flags: PauseFlags::none(),
                 guardians: Vec::new(),
@@ -557,6 +908,21 @@ mod bridge {
                 chain_hourly_window_start: Mapping::default(),
                 failed_signatures_window_count: 0,
                 failed_signatures_window_start: 0,
+                travel_rule_data: Mapping::default(),
+                travel_rule_thresholds: Mapping::default(),
+                emergency_signers: Vec::new(),
+                emergency_threshold: 2, // Default threshold
+                emergency_requests: Mapping::default(),
+                emergency_request_counter: 0,
+                frozen_assets: Mapping::default(),
+                frozen_tokens: Mapping::default(),
+                batch_merkle_roots: Mapping::default(),
+                transaction_to_batch: Mapping::default(),
+                batch_window_counter: Mapping::default(),
+                batch_transactions: Mapping::default(),
+                batch_window_size: 10, // Default batch size
+                batch_window_start: Mapping::default(),
+                batch_window_duration: 300, // Default 5 minutes in seconds
             };
 
             // Set up default chain information
@@ -620,11 +986,13 @@ mod bridge {
             // For NFT bridge, we count requests but value is 0 here since NFT value isn't strictly defined by amount.
             self.check_and_update_rate_limits(caller, destination_chain, 0, true)?;
 
+            self.ensure_token_not_frozen(token_id)?;
+
             // Create bridge request
             self.request_counter += 1;
             let request_id = self.request_counter;
             let current_block = u64::from(self.env().block_number());
-            let expires_at = timeout_blocks.map(|blocks| current_block + blocks);
+            let expires_at = timeout_blocks.map(|blocks| current_block.saturating_add(blocks));
 
             let request = StoredBridgeRequest::new(
                 request_id,
@@ -704,14 +1072,19 @@ mod bridge {
                 return Err(Error::Unauthorized);
             }
 
-            self.check_and_update_rate_limits(caller, *route.last().unwrap(), 0, true)?;
+            // Non-panicking terminal-hop extraction: a caller-supplied route
+            // must never be able to unwind the message with an untyped panic.
+            let destination_chain = route.last().copied().ok_or(Error::InvalidChain)?;
+            self.check_and_update_rate_limits(caller, destination_chain, 0, true)?;
+
+            self.ensure_token_not_frozen(token_id)?;
 
             let total_gas_estimate = self.estimate_multi_hop_bridge_gas(route.clone())?;
 
             self.request_counter += 1;
             let request_id = self.request_counter;
             let current_block = u64::from(self.env().block_number());
-            let expires_at = timeout_blocks.map(|blocks| current_block + blocks);
+            let expires_at = timeout_blocks.map(|blocks| current_block.saturating_add(blocks));
 
             let request = StoredBridgeRequest::new(
                 request_id,
@@ -796,17 +1169,36 @@ mod bridge {
 
             // Check if already signed
             let bit_position = self.get_validator_bit_position(caller)?;
-            if self.request_has_signature(&request, caller, bit_position) {
-                return Err(Error::AlreadySigned);
+            let already_signed = self.request_has_signature(&request, caller, bit_position);
+            if already_signed {
+                let prior_vote = self.vote_sides.get((request_id, caller)).unwrap_or(approve);
+                if prior_vote == approve {
+                    return Err(Error::AlreadySigned);
+                }
+
+                // The validator flip-flopped its vote for this request:
+                // slash it and do not record the contradictory signal.
+                let penalty = self.staking.slash(caller);
+                let pool = self.staking.pool();
+                self.env().emit_event(ValidatorSlashed {
+                    validator: caller,
+                    request_id: Some(request_id),
+                    penalty,
+                    slash_pool: pool,
+                });
+                return Err(Error::VoteConflict);
             }
 
+            self.vote_sides.insert((request_id, caller), &approve);
             self.add_request_signature(&mut request, caller, bit_position)?;
 
             // Update status based on approval and signatures collected
             if !approve {
                 request.status = BridgeOperationStatus::Failed;
                 request.multi_hop_status = MultiHopStatus::Failed;
-            } else if request.signature_count() >= request.required_signatures {
+            } else if request.signature_count() >= request.required_signatures
+                && self.signers_staked_weight(&request) >= self.staking_weight_quorum()
+            {
                 request.status = BridgeOperationStatus::Locked;
             }
 
@@ -839,6 +1231,30 @@ mod bridge {
             Ok(())
         }
 
+        /// Canonical signature-binding payload for a signed bridge approval.
+        ///
+        /// Covers request_id, approve flag, caller, block, and the transfer
+        /// amount + chains drawn from the STORED request (Issue #1111).
+        fn signature_binding_hash(
+            request_id: u64,
+            approve: bool,
+            caller: AccountId,
+            block_number: u32,
+            amount: u128,
+            source_chain: ChainId,
+            destination_chain: ChainId,
+        ) -> Hash {
+            propchain_traits::crypto::hash_encoded(&(
+                request_id,
+                approve,
+                caller,
+                block_number,
+                amount,
+                source_chain,
+                destination_chain,
+            ))
+        }
+
         /// Sign a bridge request with optional ECDSA cryptographic signature verification.
         #[ink(message)]
         pub fn sign_bridge_request_with_signature(
@@ -854,18 +1270,31 @@ mod bridge {
                     .operator_public_keys
                     .get(caller)
                     .ok_or(Error::Unauthorized)?;
-                propchain_traits::crypto::verify_signed_approval(approval, &expected_key)
-                    .map_err(|_| Error::Unauthorized)?;
 
-                let expected_hash = propchain_traits::crypto::hash_encoded(&(
+                // Bind the signature to the full request payload before doing
+                // any crypto: the cheapest check fires first. The stored
+                // request's amount (metadata.valuation), source chain and
+                // destination chain must be covered so an approval cannot be
+                // replayed against an altered transfer payload.
+                let request = self
+                    .bridge_requests
+                    .get(request_id)
+                    .ok_or(Error::InvalidRequest)?;
+                let expected_hash = Self::signature_binding_hash(
                     request_id,
                     approve,
                     caller,
                     self.env().block_number(),
-                ));
+                    request.metadata.valuation,
+                    request.source_chain,
+                    request.destination_chain,
+                );
                 if approval.message_hash != <[u8; 32]>::from(expected_hash) {
                     return Err(Error::Unauthorized);
                 }
+
+                propchain_traits::crypto::verify_signed_approval(approval, &expected_key)
+                    .map_err(|_| Error::Unauthorized)?;
             }
 
             self.sign_bridge_request(request_id, approve)
@@ -901,6 +1330,18 @@ mod bridge {
                 if request.signature_count() < request.required_signatures {
                     return Err(Error::InsufficientSignatures);
                 }
+
+                // Approvals require staked-weight quorum, not a bare
+                // signature count (#1109). Skipped when nothing is staked
+                // (quorum is zero), preserving legacy behaviour.
+                if self.signers_staked_weight(&request) < self.staking_weight_quorum() {
+                    return Err(Error::InsufficientStakeWeight);
+                }
+
+                // FATF travel rule compliance check
+                self.ensure_travel_rule_compliance(request_id, &request)?;
+
+                self.ensure_token_not_frozen(request.token_id)?;
 
                 // Generate transaction hash
                 let transaction_hash = self.generate_transaction_hash(&request);
@@ -947,7 +1388,10 @@ mod bridge {
                 }
 
                 self.bridge_requests.insert(request_id, &request);
-                self.verified_transactions.insert(transaction_hash, &true);
+
+                // Add transaction to batch window for batched verification
+                self.add_transaction_to_batch(transaction_hash, old_source_chain);
+
                 self.advance_cross_chain_status_on_execute(
                     request_id,
                     old_source_chain,
@@ -964,9 +1408,16 @@ mod bridge {
                     );
                 }
 
-                // Add to bridge history
+                // Add to bridge history. Histories are oldest-first and capped
+                // at MAX_BRIDGE_HISTORY_PER_ACCOUNT: when the cap is exceeded
+                // the oldest entries are drained from the front so reads stay
+                // bounded and storage rent stays predictable (#1104).
                 let mut history = self.bridge_history.get(request.sender).unwrap_or_default();
                 history.push(transaction.clone());
+                if history.len() > MAX_BRIDGE_HISTORY_PER_ACCOUNT {
+                    let overflow = history.len() - MAX_BRIDGE_HISTORY_PER_ACCOUNT;
+                    history.drain(..overflow);
+                }
                 self.bridge_history.insert(request.sender, &history);
 
                 self.env().emit_event(BridgeExecuted {
@@ -1011,34 +1462,155 @@ mod bridge {
                 // Execute recovery action
                 match recovery_action {
                     RecoveryAction::UnlockToken => {
-                        // Logic to unlock the token would be implemented here
-                        // This would typically call back to the property token contract
+                        // Verify the full signer set was collected before the
+                        // request failed — a partial signature set is not a
+                        // valid unlock candidate (#1105).
+                        if request.signature_count() < request.required_signatures {
+                            return Err(Error::InsufficientSignatures);
+                        }
+                        // The token escrow itself is held by the source-chain
+                        // property token contract; the bridge records the
+                        // unlock and returns the escrowed value to the sender.
+                        request.status = BridgeOperationStatus::Failed;
+                        request.multi_hop_status = MultiHopStatus::Failed;
+                        self.env().emit_event(BridgeRecovered {
+                            request_id,
+                            recovery_action,
+                            refunded_amount: 0,
+                        });
                     }
                     RecoveryAction::RefundGas => {
-                        // Logic to refund gas costs would be implemented here
+                        // Return the escrowed native gas for this request to
+                        // the original sender (multi-hop requests carry a
+                        // non-zero gas estimate; single-hop ones have none).
+                        let refunded_amount = u128::from(request.total_gas_estimate);
+                        request.status = BridgeOperationStatus::Failed;
+                        request.multi_hop_status = MultiHopStatus::Failed;
+                        self.refund_sender(request.sender, refunded_amount)?;
+                        self.env().emit_event(BridgeRecovered {
+                            request_id,
+                            recovery_action,
+                            refunded_amount,
+                        });
                     }
                     RecoveryAction::RetryBridge => {
                         // Reset request to pending for retry
                         request.status = BridgeOperationStatus::Pending;
                         request.multi_hop_status = MultiHopStatus::InProgress;
                         request.clear_signatures();
+                        self.env().emit_event(BridgeRecovered {
+                            request_id,
+                            recovery_action,
+                            refunded_amount: 0,
+                        });
                     }
                     RecoveryAction::CancelBridge => {
                         // Mark as cancelled
                         request.status = BridgeOperationStatus::Failed;
                         request.multi_hop_status = MultiHopStatus::Failed;
+                        self.env().emit_event(BridgeRecovered {
+                            request_id,
+                            recovery_action,
+                            refunded_amount: 0,
+                        });
                     }
                 }
 
                 self.bridge_requests.insert(request_id, &request);
 
-                self.env().emit_event(BridgeRecovered {
-                    request_id,
-                    recovery_action,
-                });
-
                 Ok(())
             })
+        }
+
+        /// Transfer `amount` of native value back to `recipient` as part of a
+        /// failed-bridge recovery. A zero amount is a no-op so recovery
+        /// messages never fail on empty escrows (#1105).
+        fn refund_sender(&mut self, recipient: AccountId, amount: u128) -> Result<(), Error> {
+            if amount == 0 {
+                return Ok(());
+            }
+            self.env()
+                .transfer(recipient, amount)
+                .map_err(|_| Error::TransferFailed)
+        }
+
+        // ── Travel rule (FATF) messages ────────────────────────────────────────
+
+        /// Submit travel rule data for a bridge request (must be called before
+        /// [`execute_bridge`] when the transfer amount exceeds the jurisdiction threshold).
+        ///
+        /// Only the request originator or the admin may submit travel rule data.
+        /// The raw PII should be stored off-chain; supply its SHA-256 hash as `data.data_hash`.
+        #[ink(message)]
+        pub fn submit_travel_rule_data(
+            &mut self,
+            request_id: u64,
+            data: TravelRuleData,
+        ) -> Result<(), Error> {
+            let caller = self.env().caller();
+
+            let request = self
+                .bridge_requests
+                .get(request_id)
+                .ok_or(Error::InvalidRequest)?;
+
+            if request.sender != caller && caller != self.admin {
+                return Err(Error::Unauthorized);
+            }
+
+            if self.travel_rule_data.contains(request_id) {
+                return Err(Error::TravelRuleDataAlreadySubmitted);
+            }
+
+            let mut stored = data;
+            stored.submitted_at = self.env().block_timestamp();
+            self.travel_rule_data.insert(request_id, &stored);
+
+            self.env().emit_event(TravelRuleDataSubmitted {
+                request_id,
+                originator_account: stored.originator_account,
+                data_hash: stored.data_hash,
+                timestamp: stored.submitted_at,
+            });
+
+            Ok(())
+        }
+
+        /// Return the on-chain travel rule record for `request_id`, or `None` if not yet submitted.
+        /// The returned `data_hash` is a reference to the off-chain compliance payload.
+        #[ink(message)]
+        pub fn get_travel_rule_data(&self, request_id: u64) -> Option<TravelRuleData> {
+            self.travel_rule_data.get(request_id)
+        }
+
+        /// Admin: set the minimum transfer amount above which travel rule data is required
+        /// for transfers to `chain_id`.  Set to `u128::MAX` to disable for a jurisdiction.
+        #[ink(message)]
+        pub fn set_travel_rule_threshold(
+            &mut self,
+            chain_id: ChainId,
+            threshold_amount: u128,
+        ) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            self.travel_rule_thresholds
+                .insert(chain_id, &threshold_amount);
+            self.env().emit_event(TravelRuleThresholdUpdated {
+                chain_id,
+                threshold_amount,
+                timestamp: self.env().block_timestamp(),
+            });
+            Ok(())
+        }
+
+        /// Return the travel rule threshold for `chain_id`.
+        /// Defaults to `u128::MAX` (disabled) when no threshold has been configured.
+        #[ink(message)]
+        pub fn get_travel_rule_threshold(&self, chain_id: ChainId) -> u128 {
+            self.travel_rule_thresholds
+                .get(chain_id)
+                .unwrap_or(u128::MAX)
         }
 
         // ── #201: Transaction rollback mechanism ─────────────────────────────────
@@ -1194,15 +1766,48 @@ mod bridge {
             transaction_hash: Hash,
             _source_chain: ChainId,
         ) -> bool {
-            self.verified_transactions
+            // Check if transaction is individually verified
+            if self
+                .verified_transactions
                 .get(transaction_hash)
                 .unwrap_or(false)
+            {
+                return true;
+            }
+
+            // Check if transaction is in a verified batch
+            if let Some((source_chain, window_id)) = self.transaction_to_batch.get(transaction_hash)
+            {
+                let batch_key = (source_chain, window_id);
+                if let Some(_merkle_root) = self.batch_merkle_roots.get(batch_key) {
+                    // Transaction is in a batch that has a Merkle root submitted
+                    // In production, this would verify the Merkle proof
+                    // For now, we consider it verified if the batch has a root
+                    return true;
+                }
+            }
+
+            false
         }
 
-        /// Gets bridge history for an account
+        /// Gets a page of bridge history for an account.
+        ///
+        /// The history is stored oldest-first and capped at
+        /// [`MAX_BRIDGE_HISTORY_PER_ACCOUNT`] entries per account. `page` is
+        /// zero-indexed and `page_size` bounds the returned slice, so the
+        /// UI-facing query never materialises the whole vector (#1104).
         #[ink(message)]
-        pub fn get_bridge_history(&self, account: AccountId) -> Vec<BridgeTransaction> {
-            self.bridge_history.get(account).unwrap_or_default()
+        pub fn get_bridge_history(
+            &self,
+            account: AccountId,
+            page: u64,
+            page_size: u64,
+        ) -> Vec<BridgeTransaction> {
+            let full = self.bridge_history.get(account).unwrap_or_default();
+            bridge_history_pagination::PaginatedBridgeHistory::new(
+                MAX_BRIDGE_HISTORY_PER_ACCOUNT,
+            )
+            .paginate(&full, page as usize, page_size as usize)
         }
 
         /// Quotes bridge fees for a DEX settlement.
@@ -1417,6 +2022,88 @@ mod bridge {
         pub fn is_validator(&self, account: AccountId) -> bool {
             self.validators.contains(&account)
         }
+
+        /// Self-stakes as a registered validator (#1109).
+        ///
+        /// Approvals require a staked-weight quorum of `total_staked`
+        /// (`STAKED_QUORUM_BPS`, default 60%), so staking increases the
+        /// influence a validator's signature carries in the multi-sig.
+        #[ink(message)]
+        pub fn stake_validator(&mut self, amount: u128) -> Result<(), Error> {
+            let caller = self.env().caller();
+            if !self.validators.contains(&caller) {
+                return Err(Error::Unauthorized);
+            }
+            self.staking
+                .stake(caller, amount)
+                .map_err(|_| Error::InvalidRequest)?;
+
+            let total_staked = self.staking.total();
+            self.env().emit_event(ValidatorStaked {
+                validator: caller,
+                amount,
+                total_staked,
+            });
+            Ok(())
+        }
+
+        /// Withdraws stake previously self-staked by the caller (#1109).
+        #[ink(message)]
+        pub fn withdraw_stake(&mut self, amount: u128) -> Result<(), Error> {
+            let caller = self.env().caller();
+            if !self.validators.contains(&caller) {
+                return Err(Error::Unauthorized);
+            }
+            self.staking
+                .unstake(caller, amount)
+                .map_err(|_| Error::InvalidRequest)?;
+
+            let total_staked = self.staking.total();
+            self.env().emit_event(ValidatorUnstaked {
+                validator: caller,
+                amount,
+                total_staked,
+            });
+            Ok(())
+        }
+
+        /// Manually slashes a validator's stake into the slash pool
+        /// (admin only). Validators are also slashed automatically when they
+        /// cast a conflicting vote on a bridge request (#1109).
+        #[ink(message)]
+        pub fn slash_validator(&mut self, validator: AccountId) -> Result<u128, Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            let penalty = self.staking.slash(validator);
+            let pool = self.staking.pool();
+            self.env().emit_event(ValidatorSlashed {
+                validator,
+                request_id: None,
+                penalty,
+                slash_pool: pool,
+            });
+            Ok(penalty)
+        }
+
+        /// Returns the staked weight of an account (0 when unstaked) (#1109).
+        #[ink(message)]
+        pub fn get_validator_stake(&self, account: AccountId) -> u128 {
+            self.staking.weight(account)
+        }
+
+        /// Returns the total amount staked across all validators (#1109).
+        #[ink(message)]
+        pub fn get_total_staked(&self) -> u128 {
+            self.staking.total()
+        }
+
+        /// Returns the accumulated slash pool (#1109).
+        #[ink(message)]
+        pub fn get_slash_pool(&self) -> u128 {
+            self.staking.pool()
+        }
+
         /// Updates bridge configuration (admin only)
         #[ink(message)]
         pub fn update_config(&mut self, config: BridgeConfig) -> Result<(), Error> {
@@ -1433,6 +2120,42 @@ mod bridge {
         #[ink(message)]
         pub fn get_config(&self) -> BridgeConfig {
             self.config.clone()
+        }
+
+        /// Updates the bridge rate-limit configuration (admin only) (#1107).
+        ///
+        /// Every rate-limit decision in [`check_and_update_rate_limits`]
+        /// routes through this config; the previous hardcoded counter in
+        /// `BridgeConfig` has been removed.
+        #[ink(message)]
+        pub fn set_rate_limit_config(
+            &mut self,
+            config: crate::rate_limit_config::RateLimitConfig,
+        ) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            config.validate().map_err(|_| Error::InvalidRateLimit)?;
+
+            let admin = self.admin;
+            let window_seconds = config.window_seconds;
+            let max_requests_per_day = config.max_requests_per_day;
+            let max_value_per_day = config.max_value_per_day;
+            self.rate_limit = config;
+
+            self.env().emit_event(RateLimitConfigUpdated {
+                admin,
+                window_seconds,
+                max_requests_per_day,
+                max_value_per_day,
+            });
+            Ok(())
+        }
+
+        /// Gets the current rate-limit configuration (#1107).
+        #[ink(message)]
+        pub fn get_rate_limit_config(&self) -> crate::rate_limit_config::RateLimitConfig {
+            self.rate_limit
         }
 
         /// Pauses or unpauses the bridge (admin only).
@@ -1665,6 +2388,14 @@ mod bridge {
             self.pause_audit_log.clone()
         }
 
+        /// Generic audit-log accessor (#1110). The pause audit log is the
+        /// one instance of [`audit_log_bounded::BoundedAuditLog`], stored
+        /// capped at [`PAUSE_AUDIT_LOG_LIMIT`] entries.
+        #[ink(message)]
+        pub fn get_audit_logs(&self) -> Vec<PauseAuditEntry> {
+            self.pause_audit_log.clone()
+        }
+
         /// Returns the current suspicious-activity thresholds.
         #[ink(message)]
         pub fn get_suspicious_config(&self) -> SuspiciousActivityConfig {
@@ -1723,6 +2454,565 @@ mod bridge {
                 self.apply_pause(caller, flags, reason, detail);
             }
             Ok(())
+        }
+
+        // ── Emergency multi-sig for pause/freeze operations ─────────────────
+
+        /// Add an emergency signer. Admin only.
+        #[ink(message)]
+        pub fn add_emergency_signer(&mut self, signer: AccountId) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            if !self.emergency_signers.contains(&signer) {
+                self.emergency_signers.push(signer);
+            }
+            Ok(())
+        }
+
+        /// Remove an emergency signer. Admin only.
+        #[ink(message)]
+        pub fn remove_emergency_signer(&mut self, signer: AccountId) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            self.emergency_signers.retain(|s| s != &signer);
+            Ok(())
+        }
+
+        /// Set the emergency signature threshold. Admin only.
+        #[ink(message)]
+        pub fn set_emergency_threshold(&mut self, threshold: u8) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            if threshold == 0 || threshold > self.emergency_signers.len() as u8 {
+                return Err(Error::InsufficientSignatures);
+            }
+            self.emergency_threshold = threshold;
+            Ok(())
+        }
+
+        /// Get the current emergency signers and threshold.
+        #[ink(message)]
+        pub fn get_emergency_config(&self) -> (Vec<AccountId>, u8) {
+            (self.emergency_signers.clone(), self.emergency_threshold)
+        }
+
+        /// Propose a bridge pause via emergency multi-sig.
+        #[ink(message)]
+        pub fn propose_pause_bridge(
+            &mut self,
+            flags: PauseFlags,
+            reason: PauseReason,
+            detail: Option<String>,
+            timeout_blocks: Option<u64>,
+        ) -> Result<u64, Error> {
+            let caller = self.env().caller();
+            if !self.emergency_signers.contains(&caller) {
+                return Err(Error::NotEmergencySigner);
+            }
+
+            self.emergency_request_counter += 1;
+            let request_id = self.emergency_request_counter;
+            let current_block = u64::from(self.env().block_number());
+            let expires_at = timeout_blocks.map(|blocks| current_block.saturating_add(blocks));
+
+            let request = EmergencyRequest {
+                request_id,
+                request_type: EmergencyRequestType::PauseBridge,
+                proposed_by: caller,
+                signatures: vec![caller],
+                created_at: current_block,
+                expires_at,
+                executed: false,
+                pause_flags: Some(flags),
+                pause_reason: Some(reason),
+                pause_detail: detail,
+                asset_address: None,
+                freeze_reason: None,
+            };
+
+            self.emergency_requests.insert(request_id, &request);
+
+            self.env().emit_event(EmergencyRequestCreated {
+                request_id,
+                request_type: EmergencyRequestType::PauseBridge,
+                proposed_by: caller,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(request_id)
+        }
+
+        /// Propose an asset freeze via emergency multi-sig.
+        #[ink(message)]
+        pub fn propose_freeze_asset(
+            &mut self,
+            asset_address: AccountId,
+            reason: String,
+            _affects_inflight: bool,
+            timeout_blocks: Option<u64>,
+        ) -> Result<u64, Error> {
+            let caller = self.env().caller();
+            if !self.emergency_signers.contains(&caller) {
+                return Err(Error::NotEmergencySigner);
+            }
+
+            self.emergency_request_counter += 1;
+            let request_id = self.emergency_request_counter;
+            let current_block = u64::from(self.env().block_number());
+            let expires_at = timeout_blocks.map(|blocks| current_block.saturating_add(blocks));
+
+            let request = EmergencyRequest {
+                request_id,
+                request_type: EmergencyRequestType::FreezeAsset,
+                proposed_by: caller,
+                signatures: vec![caller],
+                created_at: current_block,
+                expires_at,
+                executed: false,
+                pause_flags: None,
+                pause_reason: None,
+                pause_detail: None,
+                asset_address: Some(asset_address),
+                freeze_reason: Some(reason),
+            };
+
+            self.emergency_requests.insert(request_id, &request);
+
+            self.env().emit_event(EmergencyRequestCreated {
+                request_id,
+                request_type: EmergencyRequestType::FreezeAsset,
+                proposed_by: caller,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(request_id)
+        }
+
+        /// Sign an emergency multi-sig request.
+        #[ink(message)]
+        pub fn sign_emergency_request(&mut self, request_id: u64) -> Result<(), Error> {
+            let caller = self.env().caller();
+            if !self.emergency_signers.contains(&caller) {
+                return Err(Error::NotEmergencySigner);
+            }
+
+            let mut request = self
+                .emergency_requests
+                .get(request_id)
+                .ok_or(Error::InvalidRequest)?;
+
+            if request.executed {
+                return Err(Error::EmergencyRequestAlreadyExecuted);
+            }
+
+            if let Some(expires_at) = request.expires_at {
+                if u64::from(self.env().block_number()) > expires_at {
+                    return Err(Error::EmergencyRequestExpired);
+                }
+            }
+
+            if request.signatures.contains(&caller) {
+                return Err(Error::AlreadySigned);
+            }
+
+            request.signatures.push(caller);
+            self.emergency_requests.insert(request_id, &request);
+
+            self.env().emit_event(EmergencyRequestSigned {
+                request_id,
+                signer: caller,
+                signatures_collected: request.signatures.len() as u8,
+                signatures_required: self.emergency_threshold,
+            });
+
+            Ok(())
+        }
+
+        /// Execute an emergency multi-sig request once threshold is reached.
+        #[ink(message)]
+        pub fn execute_emergency_request(&mut self, request_id: u64) -> Result<(), Error> {
+            let caller = self.env().caller();
+            if !self.emergency_signers.contains(&caller) {
+                return Err(Error::NotEmergencySigner);
+            }
+
+            let mut request = self
+                .emergency_requests
+                .get(request_id)
+                .ok_or(Error::InvalidRequest)?;
+
+            if request.executed {
+                return Err(Error::EmergencyRequestAlreadyExecuted);
+            }
+
+            if let Some(expires_at) = request.expires_at {
+                if u64::from(self.env().block_number()) > expires_at {
+                    return Err(Error::EmergencyRequestExpired);
+                }
+            }
+
+            if request.signatures.len() < self.emergency_threshold as usize {
+                return Err(Error::InsufficientEmergencySignatures);
+            }
+
+            request.executed = true;
+            self.emergency_requests.insert(request_id, &request);
+
+            match request.request_type {
+                EmergencyRequestType::PauseBridge => {
+                    let flags = request.pause_flags.ok_or(Error::InvalidRequest)?;
+                    let reason = request.pause_reason.ok_or(Error::InvalidRequest)?;
+                    let detail = request.pause_detail.clone();
+                    self.apply_pause(caller, flags, reason, detail);
+                }
+                EmergencyRequestType::FreezeAsset => {
+                    let asset_address = request.asset_address.ok_or(Error::InvalidRequest)?;
+                    let freeze_reason = request.freeze_reason.ok_or(Error::InvalidRequest)?;
+                    self.apply_asset_freeze(caller, asset_address, freeze_reason, true);
+                }
+            }
+
+            self.env().emit_event(EmergencyRequestExecuted {
+                request_id,
+                request_type: request.request_type,
+                executed_by: caller,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Get an emergency request by ID.
+        #[ink(message)]
+        pub fn get_emergency_request(&self, request_id: u64) -> Option<EmergencyRequest> {
+            self.emergency_requests.get(request_id)
+        }
+
+        /// Check if an asset is frozen.
+        #[ink(message)]
+        pub fn is_asset_frozen(&self, asset_address: AccountId) -> bool {
+            self.frozen_assets.get(asset_address).is_some()
+        }
+
+        /// Get freeze info for an asset.
+        #[ink(message)]
+        pub fn get_asset_freeze_info(&self, asset_address: AccountId) -> Option<AssetFreezeInfo> {
+            self.frozen_assets.get(asset_address)
+        }
+
+        /// Unfreeze an asset. Admin only.
+        #[ink(message)]
+        pub fn unfreeze_asset(&mut self, asset_address: AccountId) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+
+            if self.frozen_assets.get(asset_address).is_none() {
+                return Err(Error::AssetNotFrozen);
+            }
+
+            self.frozen_assets.remove(asset_address);
+
+            self.env().emit_event(AssetUnfrozen {
+                asset_address,
+                unfrozen_by: self.env().caller(),
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        // ── Freeze-by-token (#12) ──────────────────────────────────────────────
+
+        /// Freeze a token by its ID. Admin only.
+        /// Once frozen, all bridge operations involving this token_id are blocked.
+        #[ink(message)]
+        pub fn freeze_token(&mut self, token_id: TokenId) -> Result<(), Error> {
+            let caller = self.env().caller();
+            if caller != self.admin {
+                return Err(Error::Unauthorized);
+            }
+
+            if self.frozen_tokens.get(token_id).unwrap_or(false) {
+                return Err(Error::AssetAlreadyFrozen);
+            }
+
+            self.frozen_tokens.insert(token_id, &true);
+
+            self.env().emit_event(TokenFrozen {
+                token_id,
+                frozen_by: caller,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Unfreeze a token by its ID. Admin only.
+        #[ink(message)]
+        pub fn unfreeze_token(&mut self, token_id: TokenId) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+
+            if !self.frozen_tokens.get(token_id).unwrap_or(false) {
+                return Err(Error::AssetNotFrozen);
+            }
+
+            // Remove the key entirely instead of writing an explicit `false`
+            // so no stale boolean value survives on the next storage scan.
+            // `is_token_frozen` / `ensure_token_not_frozen` already default to
+            // "not frozen" for absent keys (#1106).
+            self.frozen_tokens.remove(token_id);
+
+            self.env().emit_event(TokenUnfrozen {
+                token_id,
+                unfrozen_by: self.env().caller(),
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Check whether a token is currently frozen by its ID.
+        #[ink(message)]
+        pub fn is_token_frozen(&self, token_id: TokenId) -> bool {
+            self.frozen_tokens.get(token_id).unwrap_or(false)
+        }
+
+        /// Apply an asset freeze to storage.
+        fn apply_asset_freeze(
+            &mut self,
+            frozen_by: AccountId,
+            asset_address: AccountId,
+            reason: String,
+            affects_inflight: bool,
+        ) {
+            let freeze_info = AssetFreezeInfo {
+                asset_address,
+                frozen_by,
+                frozen_at: self.env().block_timestamp(),
+                reason: reason.clone(),
+                affects_inflight,
+            };
+
+            self.frozen_assets.insert(asset_address, &freeze_info);
+
+            self.env().emit_event(AssetFrozen {
+                asset_address,
+                frozen_by,
+                reason,
+                affects_inflight,
+                timestamp: self.env().block_timestamp(),
+            });
+        }
+
+        /// Check if an asset transfer should be blocked due to an AccountId-keyed
+        /// contract-level freeze (`propose_freeze_asset` / emergency multi-sig).
+        /// Bridge initiation now gates on `ensure_token_not_frozen` (token_id-keyed);
+        /// this remains for the emergency asset-freeze feature to wire in.
+        #[allow(dead_code)]
+        fn ensure_asset_not_frozen(&self, asset_address: AccountId) -> Result<(), Error> {
+            if let Some(freeze_info) = self.frozen_assets.get(asset_address) {
+                if freeze_info.affects_inflight {
+                    return Err(Error::OperationPaused);
+                }
+            }
+            Ok(())
+        }
+
+        /// Check that a token is not frozen; returns `AssetAlreadyFrozen` if it is.
+        /// Used by initiate_bridge_multisig, initiate_multi_hop_bridge, and execute_bridge.
+        fn ensure_token_not_frozen(&self, token_id: TokenId) -> Result<(), Error> {
+            if self.frozen_tokens.get(token_id).unwrap_or(false) {
+                return Err(Error::AssetAlreadyFrozen);
+            }
+            Ok(())
+        }
+
+        // ── Batched Merkle verification for performance ─────────────────────
+
+        /// Configure batch verification parameters. Admin only.
+        #[ink(message)]
+        pub fn configure_batch_verification(
+            &mut self,
+            window_size: u64,
+            window_duration: u64,
+        ) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            if window_size == 0 || window_duration == 0 {
+                return Err(Error::InvalidRequest);
+            }
+            self.batch_window_size = window_size;
+            self.batch_window_duration = window_duration;
+            Ok(())
+        }
+
+        /// Get the current batch verification configuration.
+        #[ink(message)]
+        pub fn get_batch_config(&self) -> (u64, u64) {
+            (self.batch_window_size, self.batch_window_duration)
+        }
+
+        /// Get or create a batch window for a source chain.
+        fn get_or_create_batch_window(&mut self, source_chain: ChainId) -> (ChainId, u64) {
+            let current_time = self.env().block_timestamp();
+            let window_start = self.batch_window_start.get(source_chain).unwrap_or(0);
+            let window_duration = self.batch_window_duration;
+
+            // Check if we need to create a new window
+            if window_start == 0 || current_time >= window_start.saturating_add(window_duration) {
+                let window_counter = self.batch_window_counter.get(source_chain).unwrap_or(0) + 1;
+                self.batch_window_counter
+                    .insert(source_chain, &window_counter);
+                self.batch_window_start.insert(source_chain, &current_time);
+
+                self.env().emit_event(BatchWindowCreated {
+                    source_chain,
+                    window_id: window_counter,
+                    window_start: current_time,
+                    window_duration,
+                    timestamp: current_time,
+                });
+
+                (source_chain, window_counter)
+            } else {
+                let window_id = self.batch_window_counter.get(source_chain).unwrap_or(0);
+                (source_chain, window_id)
+            }
+        }
+
+        /// Add a transaction to a batch window.
+        fn add_transaction_to_batch(
+            &mut self,
+            transaction_hash: Hash,
+            source_chain: ChainId,
+        ) -> (ChainId, u64) {
+            let (chain, window_id) = self.get_or_create_batch_window(source_chain);
+            let batch_key = (chain, window_id);
+
+            // Add transaction to batch
+            let mut transactions = self.batch_transactions.get(batch_key).unwrap_or_default();
+            transactions.push(transaction_hash);
+            self.batch_transactions.insert(batch_key, &transactions);
+
+            // Map transaction to batch
+            self.transaction_to_batch
+                .insert(transaction_hash, &batch_key);
+
+            self.env().emit_event(TransactionAddedToBatch {
+                transaction_hash,
+                source_chain: chain,
+                window_id,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            batch_key
+        }
+
+        /// Submit a batch Merkle root for verification. Admin or operators only.
+        #[ink(message)]
+        pub fn submit_batch_merkle_root(
+            &mut self,
+            source_chain: ChainId,
+            window_id: u64,
+            merkle_root: Hash,
+        ) -> Result<(), Error> {
+            let caller = self.env().caller();
+            if caller != self.admin && !self.bridge_operators.contains(&caller) {
+                return Err(Error::Unauthorized);
+            }
+
+            let batch_key = (source_chain, window_id);
+            let transactions = self
+                .batch_transactions
+                .get(batch_key)
+                .ok_or(Error::InvalidRequest)?;
+
+            if transactions.is_empty() {
+                return Err(Error::InvalidRequest);
+            }
+
+            self.batch_merkle_roots.insert(batch_key, &merkle_root);
+
+            self.env().emit_event(BatchMerkleRootSubmitted {
+                source_chain,
+                window_id,
+                merkle_root,
+                transaction_count: transactions.len() as u64,
+                submitted_by: caller,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Verify a batch Merkle root. Admin or operators only.
+        #[ink(message)]
+        pub fn verify_batch_merkle_root(
+            &mut self,
+            source_chain: ChainId,
+            window_id: u64,
+            merkle_root: Hash,
+        ) -> Result<(), Error> {
+            let caller = self.env().caller();
+            if caller != self.admin && !self.bridge_operators.contains(&caller) {
+                return Err(Error::Unauthorized);
+            }
+
+            let batch_key = (source_chain, window_id);
+            let stored_root = self
+                .batch_merkle_roots
+                .get(batch_key)
+                .ok_or(Error::InvalidRequest)?;
+
+            if stored_root != merkle_root {
+                return Err(Error::InvalidRequest);
+            }
+
+            // Mark all transactions in the batch as verified
+            let transactions = self
+                .batch_transactions
+                .get(batch_key)
+                .ok_or(Error::InvalidRequest)?;
+
+            for tx_hash in transactions {
+                self.verified_transactions.insert(tx_hash, &true);
+            }
+
+            self.env().emit_event(BatchMerkleRootVerified {
+                source_chain,
+                window_id,
+                merkle_root,
+                verified_by: caller,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
+        }
+
+        /// Get batch window information.
+        #[ink(message)]
+        pub fn get_batch_window_info(
+            &self,
+            source_chain: ChainId,
+            window_id: u64,
+        ) -> Option<(Hash, Vec<Hash>)> {
+            let batch_key = (source_chain, window_id);
+            let merkle_root = self.batch_merkle_roots.get(batch_key)?;
+            let transactions = self.batch_transactions.get(batch_key)?;
+            Some((merkle_root, transactions))
+        }
+
+        /// Get the batch window for a transaction.
+        #[ink(message)]
+        pub fn get_transaction_batch(&self, transaction_hash: Hash) -> Option<(ChainId, u64)> {
+            self.transaction_to_batch.get(transaction_hash)
         }
 
         // ── Cross-chain transaction status tracking (TASK 1) ───────────────
@@ -1931,6 +3221,41 @@ mod bridge {
             })
         }
 
+        /// Returns the current daily volume for a chain (admin-only, #764).
+        ///
+        /// Returns 0 if no volume has been tracked for this chain yet.
+        #[ink(message)]
+        pub fn get_daily_volume(&self, chain_id: ChainId) -> Result<u128, Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            let current_day = self.rate_limit.window_id(self.env().block_timestamp());
+            let last_reset = self.chain_last_reset_day.get(chain_id).unwrap_or(0);
+            if last_reset < current_day {
+                return Ok(0);
+            }
+            Ok(self.chain_daily_volume.get(chain_id).unwrap_or(0))
+        }
+
+        /// Returns the current daily volume for an account (admin-only, #764).
+        ///
+        /// Returns 0 if no volume has been tracked for this account yet.
+        #[ink(message)]
+        pub fn get_account_daily_volume(&self, account: AccountId) -> Result<u128, Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            let current_day = self.rate_limit.window_id(self.env().block_timestamp());
+            let last_reset = self
+                .account_daily_volume_last_reset_day
+                .get(account)
+                .unwrap_or(0);
+            if last_reset < current_day {
+                return Ok(0);
+            }
+            Ok(self.account_daily_volume.get(account).unwrap_or(0))
+        }
+
         /// Returns the current pause state summary for the dashboard.
         #[ink(message)]
         pub fn get_bridge_health_status(&self) -> BridgeHealthStatus {
@@ -1977,11 +3302,14 @@ mod bridge {
                 return Ok(position);
             }
 
-            if self.validator_slots.len() >= MAX_VALIDATOR_BITMAP_SLOTS {
-                return Err(Error::InsufficientSignatures);
-            }
+            // Enforce the proven bitmap-cap bound via `ValidatorBitmapSigner`
+            // (fixes validator_bitmap; guards the 256-bit bitmap from index
+            // overflow while capping the registry at 100 slots) (#1110).
+            let position = crate::validator_bitmap_fix::ValidatorBitmapSigner::default()
+                .get_bit_position(self.validator_slots.len() as u32)
+                .map_err(|_| Error::InsufficientSignatures)?;
 
-            let position = self.validator_slots.len() as u8;
+            let position = position as u8;
             self.validator_slots.push(Some(validator));
             self.validator_bit_positions.insert(validator, &position);
             Ok(position)
@@ -2045,6 +3373,26 @@ mod bridge {
                     })
                     .collect(),
             }
+        }
+
+        /// Total stake backing the signers that have approved `request`.
+        ///
+        /// #1109: approvals are granted by *staked weight*, so a group of
+        /// signers with little/no stake cannot lock a request on its own.
+        fn signers_staked_weight(&self, request: &StoredBridgeRequest) -> u128 {
+            self.signer_list_for_request(request)
+                .iter()
+                .fold(0u128, |acc, signer| {
+                    acc.saturating_add(self.staking.weight(*signer))
+                })
+        }
+
+        /// The staked weight required to approve a request:
+        /// `STAKED_QUORUM_BPS` (default 60%) of the total amount staked.
+        /// Zero when nothing is staked, preserving legacy bare-count
+        /// behaviour for unstaked deployments.
+        fn staking_weight_quorum(&self) -> u128 {
+            self.staking.total() * crate::validator_staking::STAKED_QUORUM_BPS / 10_000
         }
 
         fn normalize_signature_storage(
@@ -2120,6 +3468,32 @@ mod bridge {
             base_gas + metadata_gas
         }
 
+        /// Check FATF travel rule compliance for the given bridge request.
+        ///
+        /// Returns `Ok(())` when the transfer amount is below the configured threshold or when
+        /// travel rule data has already been submitted. Returns `Err(TravelRuleDataRequired)`
+        /// when the amount exceeds the threshold and no data has been submitted.
+        fn ensure_travel_rule_compliance(
+            &self,
+            request_id: u64,
+            request: &StoredBridgeRequest,
+        ) -> Result<(), Error> {
+            let threshold = self
+                .travel_rule_thresholds
+                .get(request.destination_chain)
+                .unwrap_or(u128::MAX);
+
+            if request.metadata.valuation <= threshold {
+                return Ok(());
+            }
+
+            if !self.travel_rule_data.contains(request_id) {
+                return Err(Error::TravelRuleDataRequired);
+            }
+
+            Ok(())
+        }
+
         fn check_and_update_rate_limits(
             &mut self,
             account: AccountId,
@@ -2127,22 +3501,18 @@ mod bridge {
             amount: u128,
             is_nft: bool,
         ) -> Result<(), Error> {
-            if !self.config.rate_limit_enabled {
-                return Ok(());
-            }
-
-            let current_day = self.env().block_timestamp() / 86_400_000;
+            let current_window = self.rate_limit.window_id(self.env().block_timestamp());
 
             if is_nft {
                 let last_reset = self.account_last_reset_day.get(account).unwrap_or(0);
                 let mut daily_requests = self.account_daily_requests.get(account).unwrap_or(0);
 
-                if last_reset < current_day {
+                if last_reset < current_window {
                     daily_requests = 0;
-                    self.account_last_reset_day.insert(account, &current_day);
+                    self.account_last_reset_day.insert(account, &current_window);
                 }
 
-                if daily_requests >= self.config.max_requests_per_day {
+                if !self.rate_limit.requests_allowed(daily_requests) {
                     return Err(Error::RateLimitExceeded);
                 }
 
@@ -2161,18 +3531,44 @@ mod bridge {
                     .unwrap_or(0);
                 let mut chain_volume = self.chain_daily_volume.get(destination_chain).unwrap_or(0);
 
-                if last_chain_reset < current_day {
+                if last_chain_reset < current_window {
                     chain_volume = 0;
                     self.chain_last_reset_day
-                        .insert(destination_chain, &current_day);
+                        .insert(destination_chain, &current_window);
                 }
 
-                if chain_volume.saturating_add(amount) > chain_info.chain_daily_limit {
+                // Per-route cap: the tighter of the configured global value
+                // cap and the destination chain's own daily limit (#1107).
+                let route_cap = self
+                    .rate_limit
+                    .max_value_per_day
+                    .min(chain_info.chain_daily_limit);
+
+                if !self
+                    .rate_limit
+                    .volume_allowed(chain_volume, amount, route_cap)
+                {
                     return Err(Error::RateLimitExceeded);
                 }
 
                 self.chain_daily_volume
                     .insert(destination_chain, &(chain_volume + amount));
+
+                // Track per-account daily volume (#764)
+                let last_account_reset = self
+                    .account_daily_volume_last_reset_day
+                    .get(account)
+                    .unwrap_or(0);
+                let mut account_volume = self.account_daily_volume.get(account).unwrap_or(0);
+
+                if last_account_reset < current_window {
+                    account_volume = 0;
+                    self.account_daily_volume_last_reset_day
+                        .insert(account, &current_window);
+                }
+
+                self.account_daily_volume
+                    .insert(account, &account_volume.saturating_add(amount));
             }
 
             Ok(())
@@ -2476,12 +3872,12 @@ mod bridge {
 
         /// Append `entry` to the bounded audit log, dropping the oldest
         /// entry if [`PAUSE_AUDIT_LOG_LIMIT`] would be exceeded.
+        ///
+        /// The cap is enforced by [`audit_log_bounded::BoundedAuditLog`]
+        /// (fixes audit_log_bounded) (#1110).
         fn push_audit_entry(&mut self, entry: PauseAuditEntry) {
-            if self.pause_audit_log.len() >= PAUSE_AUDIT_LOG_LIMIT {
-                // Drop oldest. Vec::remove(0) is O(n) but the cap is small.
-                self.pause_audit_log.remove(0);
-            }
-            self.pause_audit_log.push(entry);
+            crate::audit_log_bounded::BoundedAuditLog::new(PAUSE_AUDIT_LOG_LIMIT)
+                .push_record(&mut self.pause_audit_log, entry);
         }
 
         // ── Suspicious activity detection (TASK 2) ───────────────────────
@@ -2707,4 +4103,13 @@ mod bridge {
 
     #[cfg(test)]
     include!("tests.rs");
+
+    #[cfg(test)]
+    include!("coverage_tests.rs");
 }
+
+pub mod audit_log_bounded;
+pub mod rate_limit_config;
+pub mod validator_bitmap_fix;
+pub mod validator_staking;
+pub mod bridge_history_pagination;

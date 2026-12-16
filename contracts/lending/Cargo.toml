@@ -18,12 +18,14 @@ scale-info = { workspace = true }
 propchain-traits = { path = "../traits", default-features = false }
 
 [dev-dependencies]
+
+[target.'cfg(feature = "e2e-tests")'.dev-dependencies]
 ink_e2e = "5.0.0"
 
 [lib]
 name = "propchain_lending"
 path = "src/lib.rs"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["std"]

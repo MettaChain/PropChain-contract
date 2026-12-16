@@ -16,6 +16,24 @@ pub enum Error {
     MaxProposals,
     NotASigner,
     ProposalExpired,
+    /// Signer roster changes are blocked while proposals are actively voting.
+    SignerChangesLocked,
+    /// The signer roster is at its configured maximum (Issue #1124).
+    MaxSigners,
+    /// The caller cannot vote because they have an active delegation (Issue #1123).
+    StillDelegated,
+    /// Self-delegation is not allowed (Issue #1123).
+    InvalidDelegationTarget,
+    /// The admin rotation target is the current admin or the zero address (Issue #1126).
+    InvalidRotationTarget,
+    /// A treasury disbursement exceeds the spend limit (Issue #1122).
+    ExceedsSpendLimit,
+    /// The treasury does not hold enough funds for the disbursement (Issue #1122).
+    InsufficientTreasuryFunds,
+    /// The proposed amount is zero or otherwise unusable (Issue #1122).
+    InvalidAmount,
+    /// The native transfer for a treasury disbursement failed (Issue #1122).
+    TransferFailed,
 }
 
 impl core::fmt::Display for Error {
@@ -34,6 +52,21 @@ impl core::fmt::Display for Error {
             Error::MaxProposals => write!(f, "Maximum active proposals reached"),
             Error::NotASigner => write!(f, "Caller is not a signer"),
             Error::ProposalExpired => write!(f, "Proposal has expired"),
+            Error::SignerChangesLocked => {
+                write!(f, "Signer roster is locked while proposals are actively voting")
+            }
+            Error::MaxSigners => write!(f, "Signer roster is at its configured maximum"),
+            Error::StillDelegated => write!(f, "Delegators cannot vote directly"),
+            Error::InvalidDelegationTarget => write!(f, "Self-delegation is not allowed"),
+            Error::InvalidRotationTarget => {
+                write!(f, "Admin rotation target must differ from the admin and be non-zero")
+            }
+            Error::ExceedsSpendLimit => write!(f, "Disbursement exceeds the treasury spend limit"),
+            Error::InsufficientTreasuryFunds => {
+                write!(f, "Treasury funds are insufficient for this disbursement")
+            }
+            Error::InvalidAmount => write!(f, "The requested amount is invalid"),
+            Error::TransferFailed => write!(f, "Transfer of treasury funds failed"),
         }
     }
 }
@@ -54,6 +87,21 @@ impl ContractError for Error {
             Error::MaxProposals => governance_codes::GOVERNANCE_MAX_PROPOSALS,
             Error::NotASigner => governance_codes::GOVERNANCE_NOT_A_SIGNER,
             Error::ProposalExpired => governance_codes::GOVERNANCE_PROPOSAL_EXPIRED,
+            Error::SignerChangesLocked => governance_codes::GOVERNANCE_SIGNER_CHANGES_LOCKED,
+            Error::MaxSigners => governance_codes::GOVERNANCE_MAX_SIGNERS,
+            Error::StillDelegated => governance_codes::GOVERNANCE_STILL_DELEGATED,
+            Error::InvalidDelegationTarget => {
+                governance_codes::GOVERNANCE_INVALID_DELEGATION_TARGET
+            }
+            Error::InvalidRotationTarget => {
+                governance_codes::GOVERNANCE_INVALID_ROTATION_TARGET
+            }
+            Error::ExceedsSpendLimit => governance_codes::GOVERNANCE_EXCEEDS_SPEND_LIMIT,
+            Error::InsufficientTreasuryFunds => {
+                governance_codes::GOVERNANCE_INSUFFICIENT_TREASURY_FUNDS
+            }
+            Error::InvalidAmount => governance_codes::GOVERNANCE_INVALID_AMOUNT,
+            Error::TransferFailed => governance_codes::GOVERNANCE_TRANSFER_FAILED,
         }
     }
 
@@ -72,6 +120,21 @@ impl ContractError for Error {
             Error::MaxProposals => "Cannot create proposal: active limit reached",
             Error::NotASigner => "Only signers can perform this action",
             Error::ProposalExpired => "The proposal voting period has expired",
+            Error::SignerChangesLocked => {
+                "Signer roster is locked while proposals are actively voting"
+            }
+            Error::MaxSigners => "Signer roster is at its configured maximum",
+            Error::StillDelegated => "Delegators cannot vote directly",
+            Error::InvalidDelegationTarget => "Self-delegation is not allowed",
+            Error::InvalidRotationTarget => {
+                "Admin rotation target must differ from the admin and be non-zero"
+            }
+            Error::ExceedsSpendLimit => "Disbursement exceeds the treasury spend limit",
+            Error::InsufficientTreasuryFunds => {
+                "Treasury funds are insufficient for this disbursement"
+            }
+            Error::InvalidAmount => "The requested amount is invalid",
+            Error::TransferFailed => "Transfer of treasury funds failed",
         }
     }
 

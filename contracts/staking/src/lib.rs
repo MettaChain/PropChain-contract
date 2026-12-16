@@ -1,7 +1,17 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std, no_main)]
+#![allow(
+    unused_imports,
+    dead_code,
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments
+)]
+
+mod reward_snapshots;
+mod unbonding_tiers;
 
 #[ink::contract]
-mod staking {
+pub mod staking {
     use ink::prelude::vec::Vec;
     use ink::storage::Mapping;
     use propchain_traits::constants;
@@ -9,6 +19,14 @@ mod staking {
 
     include!("errors.rs");
     include!("types.rs");
+
+    use crate::reward_snapshots::{
+        CheckpointReason, RewardCheckpoint, RewardSnapshot, REWARD_POINTS_DENOM,
+    };
+    use crate::unbonding_tiers::{
+        effective_penalty_bps, effective_unlock_block, tier_for_duration, UnbondingTier,
+        UnbondingTierConfig, MAX_TIER_UNBONDING_BLOCKS,
+    };
 
     impl From<propchain_traits::ReentrancyError> for Error {
         fn from(_: propchain_traits::ReentrancyError) -> Self {
@@ -64,6 +82,48 @@ mod staking {
         #[ink(topic)]
         pub funder: AccountId,
         pub amount: u128,
+    }
+
+    /// A reward segment was settled for a staker and recorded in their history
+    /// (#1154). `points` is the segment's reward-per-stake at the named
+    /// `REWARD_POINTS_DENOM` scale; `total_points` is the staker's cumulative
+    /// total across every recorded segment.
+    #[ink(event)]
+    pub struct RewardCheckpointRecorded {
+        #[ink(topic)]
+        pub staker: AccountId,
+        pub block: u64,
+        pub points: u128,
+        pub rewards: u128,
+        pub total_points: u128,
+        pub reason: CheckpointReason,
+    }
+
+    /// Emitted when a stake is placed on a rung of the unbonding ladder (#1155).
+    #[ink(event)]
+    pub struct UnbondingTierAssigned {
+        #[ink(topic)]
+        pub staker: AccountId,
+        pub tier: UnbondingTier,
+        pub lock_period: LockPeriod,
+        /// Earliest block this stake can exit without penalty, i.e. the later
+        /// of the staker's own `lock_until` and the tier's minimum window.
+        pub unlock_at: u64,
+    }
+
+    /// Emitted when the admin rewrites one rung of the unbonding ladder
+    /// (#1155). Reports both the old and the new value so the change is
+    /// auditable off-chain without replaying storage.
+    #[ink(event)]
+    pub struct UnbondingTierConfigChanged {
+        #[ink(topic)]
+        pub tier: UnbondingTier,
+        pub old_unbonding_blocks: u64,
+        pub new_unbonding_blocks: u64,
+        pub old_early_exit_penalty_bps: u128,
+        pub new_early_exit_penalty_bps: u128,
+        pub early_exit_allowed: bool,
+        pub updated_by: AccountId,
     }
 
     #[ink(event)]
@@ -253,9 +313,16 @@ mod staking {
         min_stake: u128,
         acc_reward_per_share: u128,
         last_reward_block: u64,
+        /// Settled reward history per staker (#1154): the latest snapshot, and
+        /// the append-only list of segments closed at a claim boundary. A
+        /// segment recorded in `reward_history` is never re-priced, so a later
+        /// `reward_rate_bps` change cannot rewrite it.
+        reward_snapshots: Mapping<AccountId, RewardSnapshot>,
+        reward_history: Mapping<AccountId, Vec<RewardCheckpoint>>,
         governance_power: Mapping<AccountId, u128>,
         staker_list: Vec<AccountId>,
         reentrancy_guard: propchain_traits::ReentrancyGuard,
+        slashing_coordinator: Option<AccountId>,
         // ----- Parameter governance -----
         proposal_counter: u64,
         active_proposal_count: u32,
@@ -264,6 +331,20 @@ mod staking {
         voting_period_blocks: u64,
         quorum_bps: u32,
         early_withdrawal_penalty_bps: u128,
+        boost_curve: BoostCurve,
+        // ----- Unbonding tiers (#1155) -----
+        /// Rung of the A/B/C ladder each staker was placed on at `stake` time.
+        /// Absent for stakes taken before #1155, which are read as tier `C`.
+        stake_tiers: Mapping<AccountId, UnbondingTier>,
+        /// Operator-configurable parameters per ladder rung.
+        unbonding_tier_configs: Mapping<UnbondingTier, UnbondingTierConfig>,
+        // ----- Validator / Delegation -----
+        validators: Mapping<AccountId, ValidatorInfo>,
+        delegations: Mapping<(AccountId, AccountId), DelegationRecord>,
+        validator_list: Vec<AccountId>,
+        total_delegated_stake: u128,
+        validator_delegators: Mapping<AccountId, Vec<AccountId>>,
+        delegator_validator: Mapping<AccountId, AccountId>,
     }
 
     // =========================================================================
@@ -276,6 +357,7 @@ mod staking {
         /// # Arguments
         /// * `reward_rate_bps` - Annual reward rate in basis points (e.g. 500 = 5%)
         /// * `min_stake` - Minimum stake amount
+        /// Create a new staking contract with the default Linear boost curve.
         #[ink(constructor)]
         pub fn new(reward_rate_bps: u128, min_stake: u128) -> Self {
             let caller = Self::env().caller();
@@ -294,9 +376,12 @@ mod staking {
                 min_stake: safe_min,
                 acc_reward_per_share: 0,
                 last_reward_block: 0,
+                reward_snapshots: Mapping::default(),
+                reward_history: Mapping::default(),
                 governance_power: Mapping::default(),
                 staker_list: Vec::new(),
                 reentrancy_guard: propchain_traits::ReentrancyGuard::new(),
+                slashing_coordinator: None,
                 proposal_counter: 0,
                 active_proposal_count: 0,
                 param_proposals: Mapping::default(),
@@ -304,6 +389,21 @@ mod staking {
                 voting_period_blocks: DEFAULT_VOTING_PERIOD_BLOCKS,
                 quorum_bps: DEFAULT_QUORUM_BPS,
                 early_withdrawal_penalty_bps: constants::DEFAULT_EARLY_WITHDRAWAL_PENALTY_BPS,
+                boost_curve: BoostCurve::Linear,
+                stake_tiers: Mapping::default(),
+                unbonding_tier_configs: {
+                    let mut configs = Mapping::default();
+                    for tier in UnbondingTier::ALL {
+                        configs.insert(tier, &UnbondingTierConfig::default_for(tier));
+                    }
+                    configs
+                },
+                validators: Mapping::default(),
+                delegations: Mapping::default(),
+                validator_list: Vec::new(),
+                total_delegated_stake: 0,
+                validator_delegators: Mapping::default(),
+                delegator_validator: Mapping::default(),
             }
         }
 
@@ -334,6 +434,11 @@ mod staking {
         }
 
         /// Calculates pending rewards for a staker.
+        ///
+        /// This is a live projection over the open segment only: it is priced
+        /// at the *current* `reward_rate_bps` and moves as blocks pass. Segments
+        /// already settled are in `get_reward_history` and are not re-priced
+        /// (#1154).
         #[ink(message)]
         pub fn get_pending_rewards(&self, staker: AccountId) -> u128 {
             if let Some(stake) = self.stakes.get(staker) {
@@ -341,6 +446,48 @@ mod staking {
             } else {
                 0
             }
+        }
+
+        /// The staker's latest reward snapshot, if they have staked (#1154).
+        ///
+        /// Holds cumulative reward points per unit of stake (scaled by
+        /// `REWARD_POINTS_DENOM`) as of `last_updated_block`, which is the block
+        /// their most recent segment was settled at.
+        #[ink(message)]
+        pub fn get_reward_snapshot(&self, staker: AccountId) -> Option<RewardSnapshot> {
+            self.reward_snapshots.get(staker)
+        }
+
+        /// The staker's settled reward segments, oldest first (#1154).
+        ///
+        /// One entry per claim boundary, each stamped with the block it settled
+        /// at, the reward amount, the points it scored, and why it settled.
+        /// Summing `rewards` across the history gives the staker a figure that
+        /// a later config change cannot move.
+        #[ink(message)]
+        pub fn get_reward_history(&self, staker: AccountId) -> Vec<RewardCheckpoint> {
+            self.reward_history.get(staker).unwrap_or_default()
+        }
+
+        /// Total reward points the staker has scored across every settled
+        /// segment (#1154), or 0 if they have never settled one.
+        #[ink(message)]
+        pub fn get_reward_points(&self, staker: AccountId) -> u128 {
+            self.reward_snapshots
+                .get(staker)
+                .map(|snapshot| snapshot.accrued_per_token)
+                .unwrap_or(0)
+        }
+
+        /// Scale factor for reward points, as a fraction of one token of stake
+        /// per point (#1154).
+        ///
+        /// Exposed so off-chain callers can convert between the points in
+        /// `get_reward_points` and reward amounts without hard-coding the
+        /// constant.
+        #[ink(message)]
+        pub fn get_reward_points_denominator(&self) -> u128 {
+            REWARD_POINTS_DENOM
         }
 
         /// Returns the governance power for an account (own + delegated).
@@ -394,7 +541,20 @@ mod staking {
             if let Some(stake) = self.stakes.get(staker) {
                 if let Some(vesting) = stake.vesting_schedule {
                     let now = self.env().block_number() as u64;
-                    vesting.claimable_at_block(now)
+                    let total_vested = if now < vesting.cliff_block {
+                        0
+                    } else if now >= vesting.end_block {
+                        stake.original_amount
+                    } else {
+                        let blocks_elapsed = (now - vesting.cliff_block) as u128;
+                        let total_blocks = (vesting.end_block - vesting.start_block) as u128;
+                        stake
+                            .original_amount
+                            .saturating_mul(blocks_elapsed)
+                            .checked_div(total_blocks)
+                            .unwrap_or(0)
+                    };
+                    total_vested.saturating_sub(vesting.vested_amount)
                 } else {
                     0
                 }
@@ -404,7 +564,11 @@ mod staking {
         }
 
         /// Estimate projected staking rewards for a given amount, lock period, and duration.
-        /// This is a read-only calculator — no state is modified.
+        ///
+        /// This is a read-only calculator - no state is modified, and it is a
+        /// projection, not a record. A projection assumes the current
+        /// `reward_rate_bps` holds for the whole horizon; settled rewards live
+        /// in `get_reward_history` (#1154).
         #[ink(message)]
         pub fn calculate_projected_rewards(
             &self,
@@ -430,13 +594,19 @@ mod staking {
             }
 
             // Apply lock period multiplier
-            let multiplier = lock_period.multiplier();
+            let multiplier = lock_period.multiplier_with_curve(Some(self.boost_curve));
             let reward = base_reward.saturating_mul(multiplier) / 100;
 
             // Apply staking tier bonus
             let tier = self.get_tier_internal(amount);
             let tier_multiplier = tier.reward_multiplier();
             reward.saturating_mul(tier_multiplier) / 100
+        }
+
+        /// Returns the current boost curve configuration.
+        #[ink(message)]
+        pub fn get_boost_curve(&self) -> BoostCurve {
+            self.boost_curve
         }
 
         /// Returns the estimated reward plus the staking tier for a projected stake.
@@ -475,6 +645,7 @@ mod staking {
             let stake_info = StakeInfo {
                 staker: caller,
                 amount,
+                original_amount: amount,
                 staked_at: now,
                 lock_until,
                 lock_period,
@@ -483,6 +654,13 @@ mod staking {
                 auto_compound: false,
                 vesting_schedule: None,
             };
+
+            // Open this staker's reward history (#1154). The snapshot starts at
+            // zero points on the stake block; every later reward boundary
+            // rewrites it, and `reward_history` keeps the segments themselves.
+            let mut snapshot = RewardSnapshot::new();
+            snapshot.flush(0, now);
+            self.reward_snapshots.insert(caller, &snapshot);
 
             self.stakes.insert(caller, &stake_info);
             self.total_staked = self.total_staked.saturating_add(amount);
@@ -499,6 +677,8 @@ mod staking {
                 lock_period,
                 lock_until,
             });
+
+            self.assign_unbonding_tier(&stake_info);
 
             Ok(())
         }
@@ -558,6 +738,7 @@ mod staking {
             let stake_info = StakeInfo {
                 staker: caller,
                 amount,
+                original_amount: total_reward_amount,
                 staked_at: now,
                 lock_until,
                 lock_period,
@@ -569,6 +750,11 @@ mod staking {
 
             // Reserve the reward amount from the pool
             self.reward_pool = self.reward_pool.saturating_sub(total_reward_amount);
+
+            // Open this staker's reward history (#1154), as `stake` does.
+            let mut snapshot = RewardSnapshot::new();
+            snapshot.flush(0, now);
+            self.reward_snapshots.insert(caller, &snapshot);
 
             self.stakes.insert(caller, &stake_info);
             self.total_staked = self.total_staked.saturating_add(amount);
@@ -593,13 +779,28 @@ mod staking {
                 end_block,
             });
 
+            self.assign_unbonding_tier(&stake_info);
+
             Ok(())
         }
 
-        /// Unstake tokens. If called before the lock period expires, a penalty
-        /// of `early_withdrawal_penalty_bps` is deducted from the returned amount.
-        /// The penalty amount is retained in the reward pool.
-        /// If vesting schedule exists, unvested rewards are returned to the reward pool.
+        /// Unstake tokens.
+        ///
+        /// A stake exits without penalty only once *both* of its bounds have
+        /// passed (#1155): the `LockPeriod` the staker chose, and the minimum
+        /// unbonding window of the ladder rung they were placed on. Exiting
+        /// before the earlier of the two is an early exit and is priced at
+        /// `max(early_withdrawal_penalty_bps, tier.early_exit_penalty_bps)`.
+        ///
+        /// Two carve-outs:
+        /// * `LockPeriod::Flexible` has no lock, so no tier window applies to
+        ///   it — the flexible product stays flexible.
+        /// * If the operator set `early_exit_allowed = false` on the tier,
+        ///   exiting before the window is rejected with `Error::LockActive`
+        ///   instead of being priced. The shipped default is `true`.
+        ///
+        /// The penalty amount is retained in the reward pool. If a vesting
+        /// schedule exists, unvested rewards are returned to the reward pool.
         #[ink(message)]
         pub fn unstake(&mut self) -> Result<(), Error> {
             propchain_traits::non_reentrant!(self, {
@@ -607,17 +808,39 @@ mod staking {
                 let stake = self.stakes.get(caller).ok_or(Error::StakeNotFound)?;
 
                 let now = self.env().block_number() as u64;
-                let amount = stake.amount;
-                let is_early = now < stake.lock_until;
 
-                // Calculate penalty for early withdrawal (zero for on-time or flexible)
-                let penalty = if is_early && stake.lock_period != LockPeriod::Flexible {
-                    amount
-                        .saturating_mul(self.early_withdrawal_penalty_bps)
-                        .saturating_div(constants::BASIS_POINTS_DENOMINATOR as u128)
+                let amount = stake.amount;
+                let is_flexible = stake.lock_period == LockPeriod::Flexible;
+                let tier = self.stake_tiers.get(caller).unwrap_or_default();
+                let tier_config = self.tier_config_or_default(tier);
+
+                // The stake is only free once the staker's own lock *and* the
+                // tier window have both elapsed.
+                let unlock_at = effective_unlock_block(
+                    stake.staked_at,
+                    stake.lock_until,
+                    &tier_config,
+                    !is_flexible,
+                );
+                let is_early = !is_flexible && now < unlock_at;
+
+                if is_early && !tier_config.early_exit_allowed {
+                    return Err(Error::LockActive);
+                }
+
+                // A tier may raise the price of leaving early but never lower
+                // it below the contract-wide rate.
+                let penalty_bps = if is_early {
+                    effective_penalty_bps(
+                        self.early_withdrawal_penalty_bps,
+                        tier_config.early_exit_penalty_bps,
+                    )
                 } else {
                     0
                 };
+                let penalty = amount
+                    .saturating_mul(penalty_bps)
+                    .saturating_div(constants::BASIS_POINTS_DENOMINATOR as u128);
 
                 let amount_returned = amount.saturating_sub(penalty);
 
@@ -631,6 +854,7 @@ mod staking {
                 self.remove_governance_power(&stake);
 
                 self.stakes.remove(caller);
+                self.stake_tiers.remove(caller);
                 self.total_staked = self.total_staked.saturating_sub(amount);
 
                 // Penalty stays in the reward pool to benefit remaining stakers
@@ -643,7 +867,7 @@ mod staking {
                     self.staker_list.swap_remove(pos);
                 }
 
-                if is_early && stake.lock_period != LockPeriod::Flexible {
+                if is_early {
                     self.env().emit_event(EarlyWithdrawal {
                         staker: caller,
                         amount_returned,
@@ -659,6 +883,86 @@ mod staking {
                 Ok(())
             })
         }
+
+        /// Returns the unbonding ladder rung a stake sits on (#1155).
+        ///
+        /// Accounts with no recorded tier — every stake taken before #1155 —
+        /// read as tier `C`, the shortest window, so this never reports a rung
+        /// stricter than the one that will actually be enforced at `unstake`.
+        #[ink(message)]
+        pub fn get_unbonding_tier(&self, staker: AccountId) -> UnbondingTier {
+            self.stake_tiers.get(staker).unwrap_or_default()
+        }
+
+        /// Returns the operator-configurable parameters for one ladder rung.
+        #[ink(message)]
+        pub fn get_unbonding_tier_config(&self, tier: UnbondingTier) -> UnbondingTierConfig {
+            self.tier_config_or_default(tier)
+        }
+
+        /// Returns the block at which a staker's current position becomes free
+        /// to exit: the later of their own `lock_until` and their tier's
+        /// minimum window. `0` if the account has no active stake.
+        #[ink(message)]
+        pub fn get_unbonding_tier_unlock_at(&self, staker: AccountId) -> u64 {
+            match self.stakes.get(staker) {
+                Some(stake) => {
+                    let tier = self.stake_tiers.get(staker).unwrap_or_default();
+                    let is_flexible = stake.lock_period == LockPeriod::Flexible;
+                    effective_unlock_block(
+                        stake.staked_at,
+                        stake.lock_until,
+                        &self.tier_config_or_default(tier),
+                        !is_flexible,
+                    )
+                }
+                None => 0,
+            }
+        }
+
+        /// Updates one rung of the unbonding ladder (admin only).
+        ///
+        /// `unbonding_blocks` may be `0` (disables the tier minimum, restoring
+        /// the pre-#1155 single-`lock_until` behaviour) but may not exceed
+        /// `MAX_TIER_UNBONDING_BLOCKS`, so a typo cannot pin every affected
+        /// stake until the chain state is replaced. `early_exit_penalty_bps`
+        /// may not exceed `constants::MAX_EARLY_WITHDRAWAL_PENALTY_BPS`.
+        ///
+        /// The change applies to future exits; it does not re-price a penalty
+        /// that has already been charged, and it cannot shorten a staker's own
+        /// `LockPeriod`, only lengthen the floor beneath it.
+        #[ink(message)]
+        pub fn set_unbonding_tier_config(
+            &mut self,
+            tier: UnbondingTier,
+            config: UnbondingTierConfig,
+        ) -> Result<(), Error> {
+            if self.env().caller() != self.admin {
+                return Err(Error::Unauthorized);
+            }
+            if config.unbonding_blocks > MAX_TIER_UNBONDING_BLOCKS {
+                return Err(Error::InvalidConfig);
+            }
+            if config.early_exit_penalty_bps > constants::MAX_EARLY_WITHDRAWAL_PENALTY_BPS {
+                return Err(Error::InvalidConfig);
+            }
+
+            let old = self.tier_config_or_default(tier);
+            self.unbonding_tier_configs.insert(tier, &config);
+
+            self.env().emit_event(UnbondingTierConfigChanged {
+                tier,
+                old_unbonding_blocks: old.unbonding_blocks,
+                new_unbonding_blocks: config.unbonding_blocks,
+                old_early_exit_penalty_bps: old.early_exit_penalty_bps,
+                new_early_exit_penalty_bps: config.early_exit_penalty_bps,
+                early_exit_allowed: config.early_exit_allowed,
+                updated_by: self.env().caller(),
+            });
+
+            Ok(())
+        }
+
         /// Update the early withdrawal penalty rate. Admin only.
         /// `penalty_bps` must not exceed `MAX_EARLY_WITHDRAWAL_PENALTY_BPS`.
         ///
@@ -688,9 +992,22 @@ mod staking {
                 let mut stake = self.stakes.get(caller).ok_or(Error::StakeNotFound)?;
 
                 // Determine how much can be claimed
-                let claimable_amount = if let Some(mut vesting) = stake.vesting_schedule {
+                let staked_basis = stake.amount;
+                let claimable_amount = if let Some(vesting) = stake.vesting_schedule {
                     let now = self.env().block_number() as u64;
-                    let total_vested = vesting.calculate_vested_at_block(now);
+                    let total_vested = if now < vesting.cliff_block {
+                        0
+                    } else if now >= vesting.end_block {
+                        stake.original_amount
+                    } else {
+                        let blocks_elapsed = (now - vesting.cliff_block) as u128;
+                        let total_blocks = (vesting.end_block - vesting.start_block) as u128;
+                        stake
+                            .original_amount
+                            .saturating_mul(blocks_elapsed)
+                            .checked_div(total_blocks)
+                            .unwrap_or(0)
+                    };
                     let claimable = total_vested.saturating_sub(vesting.vested_amount);
                     if claimable == 0 {
                         return Err(Error::NoRewards);
@@ -726,6 +1043,13 @@ mod staking {
                         amount: claimable_amount,
                         total_vested: vesting.vested_amount,
                     });
+                    self.record_reward_checkpoint(
+                        caller,
+                        staked_basis,
+                        claimable_amount,
+                        CheckpointReason::VestingClaimed,
+                        now,
+                    );
                 } else if stake.auto_compound {
                     stake.amount = stake.amount.saturating_add(claimable_amount);
                     self.total_staked = self.total_staked.saturating_add(claimable_amount);
@@ -746,6 +1070,13 @@ mod staking {
                         staker: caller,
                         amount: claimable_amount,
                     });
+                    self.record_reward_checkpoint(
+                        caller,
+                        staked_basis,
+                        claimable_amount,
+                        CheckpointReason::AutoCompounded,
+                        now,
+                    );
                 } else {
                     stake.staked_at = now;
                     stake.reward_debt = self.acc_reward_per_share;
@@ -755,6 +1086,13 @@ mod staking {
                         staker: caller,
                         amount: claimable_amount,
                     });
+                    self.record_reward_checkpoint(
+                        caller,
+                        staked_basis,
+                        claimable_amount,
+                        CheckpointReason::Claimed,
+                        now,
+                    );
                 }
 
                 Ok(claimable_amount)
@@ -835,6 +1173,11 @@ mod staking {
         }
 
         /// Update staking configuration. Only admin may call.
+        ///
+        /// `reward_rate_bps` only prices what accrues *after* this call.
+        /// Segments already settled into a staker's reward history are recorded
+        /// in `reward_history` and are never re-priced (#1154); the open segment
+        /// is projected at the new rate by `get_pending_rewards`.
         #[ink(message)]
         pub fn update_config(
             &mut self,
@@ -1061,6 +1404,46 @@ mod staking {
             Ok(())
         }
 
+        /// Settle `rewards` into the staker's reward history (#1154).
+        ///
+        /// Appends a checkpoint stamped with `block`, moves the staker's
+        /// snapshot to the new cumulative points total, and emits
+        /// `RewardCheckpointRecorded`. Call this at a reward boundary - i.e.
+        /// exactly where the live accrual clock is reset - so a segment is
+        /// recorded once and never re-priced. `staked` is the stake the segment
+        /// was earned against, which is what the segment's points are scored
+        /// against.
+        fn record_reward_checkpoint(
+            &mut self,
+            staker: AccountId,
+            staked: u128,
+            rewards: u128,
+            reason: CheckpointReason,
+            block: u64,
+        ) {
+            let checkpoint = RewardCheckpoint::new(staked, rewards, block, reason);
+
+            let mut history = self.reward_history.get(staker).unwrap_or_default();
+            history.push(checkpoint);
+            self.reward_history.insert(staker, &history);
+
+            let mut snapshot = self.reward_snapshots.get(staker).unwrap_or_default();
+            let total_points = snapshot
+                .accrued_per_token
+                .saturating_add(checkpoint.points);
+            snapshot.flush(total_points, block);
+            self.reward_snapshots.insert(staker, &snapshot);
+
+            self.env().emit_event(RewardCheckpointRecorded {
+                staker,
+                block,
+                points: checkpoint.points,
+                rewards,
+                total_points,
+                reason,
+            });
+        }
+
         fn calculate_rewards(&self, stake: &StakeInfo) -> u128 {
             let now = self.env().block_number() as u64;
             let blocks_staked = now.saturating_sub(stake.staked_at) as u128;
@@ -1077,13 +1460,51 @@ mod staking {
                 / constants::REWARD_RATE_PRECISION
                 / 5_256_000; // blocks per year
 
-            let multiplier = stake.lock_period.multiplier();
+            let multiplier = stake
+                .lock_period
+                .multiplier_with_curve(Some(self.boost_curve));
             let reward = base_reward.saturating_mul(multiplier) / 100;
 
             // Apply staking tier bonus multiplier
             let tier = self.get_tier_internal(stake.amount);
             let tier_multiplier = tier.reward_multiplier();
             reward.saturating_mul(tier_multiplier) / 100
+        }
+
+        /// Places a freshly created stake on the unbonding ladder (#1155) and
+        /// announces the resulting unlock block.
+        ///
+        /// The rung is derived from the staker's chosen `LockPeriod` only; see
+        /// the module header in `unbonding_tiers.rs` for why stake *amount* is
+        /// deliberately not an input (it already selects `StakingTier`).
+        fn assign_unbonding_tier(&mut self, stake: &StakeInfo) {
+            let tier = tier_for_duration(stake.lock_period.duration_blocks());
+            self.stake_tiers.insert(stake.staker, &tier);
+
+            let is_flexible = stake.lock_period == LockPeriod::Flexible;
+            let unlock_at = effective_unlock_block(
+                stake.staked_at,
+                stake.lock_until,
+                &self.tier_config_or_default(tier),
+                !is_flexible,
+            );
+
+            self.env().emit_event(UnbondingTierAssigned {
+                staker: stake.staker,
+                tier,
+                lock_period: stake.lock_period,
+                unlock_at,
+            });
+        }
+
+        /// Reads a rung's configuration, falling back to the shipped default
+        /// when the mapping has no entry. Keeps a ladder that was never written
+        /// (or was written before this constructor) from reading as a zero
+        /// window.
+        fn tier_config_or_default(&self, tier: UnbondingTier) -> UnbondingTierConfig {
+            self.unbonding_tier_configs
+                .get(tier)
+                .unwrap_or_else(|| UnbondingTierConfig::default_for(tier))
         }
 
         fn get_tier_internal(&self, amount: u128) -> StakingTier {
@@ -1118,6 +1539,7 @@ mod staking {
                         return Err(Error::InvalidConfig);
                     }
                 }
+                ParamKind::BoostCurve(_) => {} // any curve is valid
             }
             Ok(())
         }
@@ -1143,6 +1565,9 @@ mod staking {
                 }
                 ParamKind::QuorumBps(v) => {
                     self.quorum_bps = v;
+                }
+                ParamKind::BoostCurve(v) => {
+                    self.boost_curve = v;
                 }
             }
         }
@@ -1319,11 +1744,24 @@ mod staking {
             Ok(())
         }
 
+        /// Sets the slashing coordinator contract address.
+        #[ink(message)]
+        pub fn set_slashing_coordinator(&mut self, coordinator: AccountId) -> Result<(), Error> {
+            self.ensure_admin()?;
+            self.slashing_coordinator = Some(coordinator);
+            Ok(())
+        }
+
         /// Admin-only: slash a validator and propagate to all delegators.
         #[ink(message)]
         pub fn slash_validator(&mut self, validator: AccountId) -> Result<(), Error> {
             propchain_traits::non_reentrant!(self, {
-                self.ensure_admin()?;
+                let coordinator = self
+                    .slashing_coordinator
+                    .ok_or(Error::NoSlashingCoordinator)?;
+                if self.env().caller() != coordinator {
+                    return Err(Error::Unauthorized);
+                }
                 if !self.validators.contains(validator) {
                     return Err(Error::ValidatorNotFound);
                 }

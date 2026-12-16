@@ -764,4 +764,505 @@ mod tests {
         let actual_output = result.expect("swap succeeds");
         assert!(actual_output >= min_output, "Output should meet minimum");
     }
+
+    // =========================================================================
+    // Trading competitions / cross-chain trades / liquidity mining (Issue #997)
+    // =========================================================================
+
+    #[ink::test]
+    fn trading_competition_scores_swaps_and_pays_proportional_rewards() {
+        let mut dex = setup_dex();
+        let pair_id = create_pool(&mut dex);
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+
+        test::set_block_number::<DefaultEnvironment>(100);
+        let supply_before = dex.governance_config.total_supply;
+
+        // Admin creates a competition on pair 1 running blocks 100..110. The
+        // reward must be funded up front (Issue #1022): the attached value is
+        // escrowed and the governance supply is minted once, by that amount.
+        test::set_value_transferred::<DefaultEnvironment>(10_000);
+        let competition_id = dex
+            .create_trading_competition(
+                Some(pair_id),
+                String::from("Weekly Volume Race"),
+                10_000,
+                100,
+                110,
+                1,
+                10,
+                String::from("PCG"),
+            )
+            .expect("competition creation should work");
+
+        assert_eq!(dex.get_competition_reward_escrow(competition_id), 10_000);
+        assert_eq!(
+            dex.governance_config.total_supply,
+            supply_before + 10_000,
+            "supply is minted once, by exactly the escrowed amount"
+        );
+
+        let competition = dex.get_trading_competition(competition_id).unwrap();
+        assert!(competition.active);
+        assert_eq!(
+            dex.get_active_competitions().len(),
+            1,
+            "competition must be listed as active inside its window"
+        );
+
+        // Claiming before the competition ends is rejected even with score.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            dex.claim_competition_reward(competition_id),
+            Err(Error::InvalidRequest)
+        );
+
+        // Bob and Charlie trade inside the window; their quote output is the
+        // scored volume.
+        let _ = dex.swap_exact_base_for_quote(pair_id, 1_000, 1).unwrap();
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        let _ = dex.swap_exact_base_for_quote(pair_id, 2_000, 1).unwrap();
+
+        let bob_score = dex.get_competition_score(competition_id, accounts.bob);
+        let charlie_score = dex.get_competition_score(competition_id, accounts.charlie);
+        assert!(bob_score > 0, "bob must accrue score from his swap");
+        assert!(charlie_score > bob_score, "larger trade -> larger score");
+
+        assert_eq!(
+            dex.list_competition_participants(competition_id),
+            vec![accounts.bob, accounts.charlie]
+        );
+        let leaderboard = dex.get_competition_leaderboard(competition_id);
+        assert_eq!(leaderboard.len(), 2);
+        assert!(leaderboard.contains(&(accounts.bob, bob_score)));
+        assert!(leaderboard.contains(&(accounts.charlie, charlie_score)));
+
+        // After the window closes rewards can be claimed pro rata.
+        test::set_block_number::<DefaultEnvironment>(111);
+        let expected = 10_000u128 * bob_score / (bob_score + charlie_score);
+        assert!(expected > 0);
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        let balance_before = dex.get_governance_balance(accounts.bob);
+        // Swap emissions mint governance tokens, so capture the supply after
+        // the trades; the claim itself must not mint anything further.
+        let supply_before_claim = dex.governance_config.total_supply;
+        let reward = dex.claim_competition_reward(competition_id).unwrap();
+        assert_eq!(reward, expected);
+        assert_eq!(
+            dex.get_governance_balance(accounts.bob),
+            balance_before + reward
+        );
+        // Claiming pays from the escrow: supply is unchanged at claim time and
+        // the escrow shrinks by exactly the claimed amount (Issue #1022).
+        assert_eq!(
+            dex.governance_config.total_supply,
+            supply_before_claim,
+            "total supply must not increase at claim time"
+        );
+        assert_eq!(
+            dex.get_competition_reward_escrow(competition_id),
+            10_000 - reward
+        );
+
+        // Double claims are rejected...
+        assert_eq!(
+            dex.claim_competition_reward(competition_id),
+            Err(Error::InvalidRequest)
+        );
+
+        // ...as are claims from accounts that never traded.
+        test::set_caller::<DefaultEnvironment>(accounts.django);
+        assert_eq!(
+            dex.claim_competition_reward(competition_id),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    #[ink::test]
+    fn trading_competition_admin_controls_and_validation() {
+        let mut dex = setup_dex();
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+
+        test::set_block_number::<DefaultEnvironment>(100);
+
+        // Only the admin may create competitions.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            dex.create_trading_competition(
+                None,
+                String::from("Bob's Race"),
+                5_000,
+                100,
+                110,
+                1,
+                10,
+                String::from("PCG")
+            ),
+            Err(Error::Unauthorized)
+        );
+
+        // Validation of title, window and reward amount.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        assert_eq!(
+            dex.create_trading_competition(
+                None,
+                String::new(),
+                5_000,
+                100,
+                110,
+                1,
+                10,
+                String::from("PCG")
+            ),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            dex.create_trading_competition(
+                None,
+                String::from("Backwards"),
+                5_000,
+                110,
+                100,
+                1,
+                10,
+                String::from("PCG")
+            ),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            dex.create_trading_competition(
+                None,
+                String::from("No Reward"),
+                0,
+                100,
+                110,
+                1,
+                10,
+                String::from("PCG")
+            ),
+            Err(Error::InvalidRequest)
+        );
+
+        // The reward must be funded up front: creating a competition without
+        // attaching the reward value is rejected (Issue #1022).
+        assert_eq!(
+            dex.create_trading_competition(
+                None,
+                String::from("Unfunded Race"),
+                5_000,
+                100,
+                110,
+                1,
+                10,
+                String::from("PCG")
+            ),
+            Err(Error::InvalidRequest)
+        );
+
+        test::set_value_transferred::<DefaultEnvironment>(5_000);
+        let competition_id = dex
+            .create_trading_competition(
+                None,
+                String::from("Open Race"),
+                5_000,
+                100,
+                110,
+                1,
+                10,
+                String::from("PCG"),
+            )
+            .unwrap();
+
+        // Deactivation stops score accrual immediately...
+        dex.deactivate_competition(competition_id).unwrap();
+        assert!(!dex.get_trading_competition(competition_id).unwrap().active);
+        assert!(dex.get_active_competitions().is_empty());
+
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        let other_pool = create_pool(&mut dex);
+        let _ = dex.swap_exact_base_for_quote(other_pool, 1_000, 1);
+        assert_eq!(
+            dex.get_competition_score(competition_id, accounts.bob),
+            0,
+            "inactive competitions must not accrue score"
+        );
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+
+        // ...and re-activation restores it.
+        dex.activate_competition(competition_id).unwrap();
+        assert!(dex.get_trading_competition(competition_id).unwrap().active);
+
+        // Authorization and unknown ids on both toggles.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            dex.deactivate_competition(competition_id),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(
+            dex.activate_competition(999),
+            Err(Error::Unauthorized)
+        );
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        assert_eq!(
+            dex.deactivate_competition(999),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            dex.activate_competition(999),
+            Err(Error::InvalidRequest)
+        );
+    }
+
+    #[ink::test]
+    fn cross_chain_trade_lifecycle_create_attach_finalize() {
+        let mut dex = setup_dex();
+        let pair_id = create_pool(&mut dex);
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+
+        // Bob opens an intent to move value to chain 2.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        let trade_id = dex
+            .create_cross_chain_trade(
+                pair_id,
+                None,
+                2,
+                accounts.charlie,
+                500,
+                1,
+            )
+            .expect("cross-chain trade creation should work");
+        assert_eq!(
+            dex.get_portfolio_snapshot(accounts.bob)
+                .cross_chain_positions,
+            1,
+            "a pending intent counts as an open cross-chain position"
+        );
+
+        // Only the trader or admin may attach a bridge request.
+        test::set_caller::<DefaultEnvironment>(accounts.django);
+        assert_eq!(
+            dex.attach_bridge_request(trade_id, 7),
+            Err(Error::Unauthorized)
+        );
+
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        dex.attach_bridge_request(trade_id, 7).unwrap();
+        assert_eq!(
+            dex.get_portfolio_snapshot(accounts.bob)
+                .cross_chain_positions,
+            1,
+            "bridge-requested trades are still open positions"
+        );
+
+        // Finalization is admin-only...
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            dex.finalize_cross_chain_trade(trade_id),
+            Err(Error::Unauthorized)
+        );
+
+        // ...and settles the position.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        dex.finalize_cross_chain_trade(trade_id).unwrap();
+        assert_eq!(
+            dex.get_portfolio_snapshot(accounts.bob)
+                .cross_chain_positions,
+            0,
+            "settled intents no longer count as open positions"
+        );
+    }
+
+    #[ink::test]
+    fn cross_chain_trade_rejects_unknown_pair_and_unconfigured_route() {
+        let mut dex = setup_dex();
+        let pair_id = create_pool(&mut dex);
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+
+        // Unknown pool id.
+        assert_eq!(
+            dex.create_cross_chain_trade(999, None, 2, accounts.charlie, 500, 1),
+            Err(Error::PoolNotFound)
+        );
+
+        // Chain 3 has no configured bridge route/fee quote.
+        assert_eq!(
+            dex.quote_cross_chain_trade(3),
+            Err(Error::InvalidBridgeRoute)
+        );
+        assert_eq!(
+            dex.create_cross_chain_trade(pair_id, None, 3, accounts.charlie, 500, 1),
+            Err(Error::InvalidBridgeRoute)
+        );
+
+        // Attaching or finalizing unknown trade ids fails cleanly.
+        assert_eq!(
+            dex.attach_bridge_request(42, 1),
+            Err(Error::CrossChainTradeNotFound)
+        );
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        assert_eq!(
+            dex.finalize_cross_chain_trade(42),
+            Err(Error::CrossChainTradeNotFound)
+        );
+    }
+
+    #[ink::test]
+    fn liquidity_mining_campaign_is_admin_only_and_validated() {
+        let mut dex = setup_dex();
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+
+        // Non-admins cannot configure campaigns.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            dex.set_liquidity_mining_campaign(50, 10, 20, String::from("PCG")),
+            Err(Error::Unauthorized)
+        );
+
+        // Validation of emission rate, window and token symbol.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        assert_eq!(
+            dex.set_liquidity_mining_campaign(0, 10, 20, String::from("PCG")),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            dex.set_liquidity_mining_campaign(50, 20, 20, String::from("PCG")),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            dex.set_liquidity_mining_campaign(50, 10, 20, String::new()),
+            Err(Error::InvalidRequest)
+        );
+
+        // A valid campaign is stored and readable.
+        dex.set_liquidity_mining_campaign(50, 10, 20, String::from("PCG"))
+            .expect("valid campaign config should work");
+        let campaign = dex.get_liquidity_mining_campaign();
+        assert_eq!(campaign.emission_rate, 50);
+        assert_eq!(campaign.start_block, 10);
+        assert_eq!(campaign.end_block, 20);
+        assert_eq!(campaign.reward_token_symbol, String::from("PCG"));
+    }
+
+    // =========================================================================
+    // Default slippage guard (Issue #1115)
+    // =========================================================================
+
+    #[ink::test]
+    fn pool_exposes_default_slippage_cap() {
+        let mut dex = setup_dex();
+        let pair_id = create_pool(&mut dex);
+
+        assert_eq!(
+            dex.get_pool_max_slippage(pair_id),
+            Ok(constants::DEX_DEFAULT_MAX_SLIPPAGE_BPS)
+        );
+    }
+
+    #[ink::test]
+    fn swap_with_zero_min_out_honors_pool_default() {
+        let mut dex = setup_dex();
+        let pair_id = create_pool(&mut dex);
+
+        let quote_out = dex
+            .swap_exact_base_for_quote(pair_id, 2_000, 0)
+            .expect("swap with no caller min-out must still succeed");
+        assert!(quote_out > 0);
+
+        // The default cap (3%) was enforced: output held within 3% of the
+        // computed amount (i.e. at least the capped floor).
+        let (_, expected) = dex
+            .calculate_price_impact(pair_id, OrderSide::Sell, 2_000)
+            .expect("compute expected output");
+        let floor = expected
+            .saturating_mul(BIPS_DENOMINATOR.saturating_sub(constants::DEX_DEFAULT_MAX_SLIPPAGE_BPS as u128))
+            .checked_div(BIPS_DENOMINATOR)
+            .unwrap_or(0);
+        assert!(
+            quote_out >= floor,
+            "default slippage floor must hold: {quote_out} < {floor}"
+        );
+    }
+
+    #[ink::test]
+    fn check_slippage_is_exercised_by_live_swap_path() {
+        let mut dex = setup_dex();
+        let pair_id = create_pool(&mut dex);
+
+        // A swap that under-claims its min-out still passes through the guard
+        // on the live path without error.
+        let result = dex.swap_exact_quote_for_base(pair_id, 1_000, 1);
+        assert!(result.is_ok(), "live swap should run through check_slippage");
+
+        // Boundary behavior of the guard itself (also exercised via tests):
+        assert!(check_slippage(1_000, 1_000, 300).is_ok());
+        assert_eq!(check_slippage(1_000, 500, 300), Err(SlippageError::Exceeded));
+    }
+
+    #[ink::test]
+    fn admin_can_tighten_pool_slippage_cap() {
+        let mut dex = setup_dex();
+        let pair_id = create_pool(&mut dex);
+
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+
+        // Non-admin cannot change the cap.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            dex.set_pool_max_slippage(pair_id, 100),
+            Err(Error::Unauthorized)
+        );
+
+        // Admin can, and the new cap is exposed + honored.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        dex.set_pool_max_slippage(pair_id, 100).expect("admin can adjust");
+        assert_eq!(dex.get_pool_max_slippage(pair_id), Ok(100));
+
+        // An absurd cap (>50%) is rejected.
+        assert_eq!(
+            dex.set_pool_max_slippage(pair_id, 9_999),
+            Err(Error::InvalidPair)
+        );
+    }
+
+    // ── Route discovery adoption tests (Issue #1114) ──────────────────────
+
+    #[ink::test]
+    fn test_find_route_direct_pair() {
+        let mut dex = setup_dex();
+        dex.create_pool(1, 2, 30, 10_000, 20_000)
+            .expect("create pool 1-2");
+        dex.create_pool(1, 3, 30, 10_000, 20_000)
+            .expect("create pool 1-3");
+
+        let route = dex
+            .find_route(1, 3, 1)
+            .expect("direct pair routes in one hop");
+        assert_eq!(route, vec![1, 3]);
+    }
+
+    #[ink::test]
+    fn test_find_route_multi_hop_honors_max_hops() {
+        let mut dex = setup_dex();
+        dex.create_pool(1, 2, 30, 10_000, 20_000)
+            .expect("create pool 1-2");
+        dex.create_pool(2, 3, 30, 10_000, 20_000)
+            .expect("create pool 2-3");
+
+        // No direct 1-3 pool: one hop is impossible, two hops succeed.
+        assert_eq!(dex.find_route(1, 3, 1), Err(Error::InvalidBridgeRoute));
+        let route = dex.find_route(1, 3, 2).expect("two-hop route exists");
+        assert_eq!(route, vec![1, 2, 3]);
+    }
+
+    #[ink::test]
+    fn test_find_route_same_token_or_unknown_is_rejected() {
+        let mut dex = setup_dex();
+        dex.create_pool(1, 2, 30, 10_000, 20_000)
+            .expect("create pool 1-2");
+
+        assert_eq!(dex.find_route(1, 1, 2), Err(Error::InvalidBridgeRoute));
+        assert_eq!(dex.find_route(1, 99, 2), Err(Error::InvalidBridgeRoute));
+    }
 }

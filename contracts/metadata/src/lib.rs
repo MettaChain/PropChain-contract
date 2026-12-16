@@ -1,3 +1,4 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unexpected_cfgs)]
 #![allow(clippy::new_without_default)]
@@ -569,16 +570,35 @@ mod propchain_metadata {
         // METADATA VERSIONING & HISTORY
         // ====================================================================
 
-        /// Gets metadata version history for a property
+        /// Gets a page of metadata version history for a property.
+        ///
+        /// Returns at most `limit` entries in ascending version order, starting
+        /// at `from_version`, so callers can page through the full history with
+        /// a bounded number of storage reads per call (O(limit) instead of
+        /// O(total versions)). Pass the last returned entry's `version + 1` as
+        /// `from_version` to fetch the next page; an empty result means the end
+        /// of the history has been reached (or the property is unknown).
         #[ink(message)]
-        pub fn get_version_history(&self, property_id: PropertyId) -> Vec<MetadataVersionEntry> {
+        pub fn get_version_history(
+            &self,
+            property_id: PropertyId,
+            from_version: MetadataVersion,
+            limit: u32,
+        ) -> Vec<MetadataVersionEntry> {
             let metadata = match self.metadata.get(property_id) {
                 Some(m) => m,
                 None => return Vec::new(),
             };
+            if limit == 0 || from_version > metadata.version {
+                return Vec::new();
+            }
+            let end = u32::min(
+                from_version.saturating_add(limit),
+                metadata.version.saturating_add(1),
+            );
 
-            let mut history = Vec::new();
-            for v in 1..=metadata.version {
+            let mut history = Vec::with_capacity((end - from_version) as usize);
+            for v in from_version..end {
                 if let Some(entry) = self.version_history.get((property_id, v)) {
                     history.push(entry);
                 }
@@ -809,5 +829,577 @@ mod propchain_metadata {
     // UNIT TESTS
     // ========================================================================
     #[cfg(test)]
-    mod tests {}
+    mod tests {
+        use ink::env::{test, DefaultEnvironment};
+
+        use super::*;
+
+        fn setup() -> AdvancedMetadataRegistry {
+            test::set_caller::<DefaultEnvironment>(
+                test::default_accounts::<DefaultEnvironment>().alice,
+            );
+            AdvancedMetadataRegistry::new()
+        }
+
+        fn sample_core() -> CoreMetadata {
+            CoreMetadata {
+                name: "Sunset Villa".into(),
+                location: "Lisbon, PT".into(),
+                size_sqm: 250,
+                property_type: MetadataPropertyType::Residential,
+                valuation: 750_000,
+                legal_description: "Freehold townhouse".into(),
+                coordinates: Some((3_872_230, -913_930)),
+                year_built: Some(2015),
+                bedrooms: Some(4),
+                bathrooms: Some(3),
+                zoning: None,
+            }
+        }
+
+        fn sample_ipfs() -> IpfsResources {
+            IpfsResources {
+                metadata_cid: Some(
+                    "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".into(),
+                ),
+                documents_cid: None,
+                images_cid: None,
+                legal_docs_cid: None,
+                virtual_tour_cid: None,
+                floor_plans_cid: None,
+            }
+        }
+
+        fn create_sample_metadata(contract: &mut AdvancedMetadataRegistry, property_id: u64) {
+            test::set_caller::<DefaultEnvironment>(
+                test::default_accounts::<DefaultEnvironment>().bob,
+            );
+            assert_eq!(
+                contract.create_metadata(
+                    property_id,
+                    sample_core(),
+                    sample_ipfs(),
+                    [1u8; 32].into()
+                ),
+                Ok(())
+            );
+        }
+
+        #[ink::test]
+        fn test_create_grants_ownership_and_rejects_duplicates() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            create_sample_metadata(&mut contract, 1);
+
+            // Creator is recorded as owner and the metadata is queryable
+            let stored = contract.get_metadata(1).unwrap();
+            assert_eq!(stored.created_by, accounts.bob);
+            assert_eq!(stored.version, 1);
+            assert!(!stored.is_finalized);
+            assert_eq!(contract.current_version(1), Some(1));
+            assert_eq!(contract.total_properties(), 1);
+
+            // A second create for the same property is rejected
+            assert_eq!(
+                contract.create_metadata(1, sample_core(), sample_ipfs(), [2u8; 32].into()),
+                Err(Error::InvalidMetadata)
+            );
+
+            // Missing required fields are rejected
+            let mut invalid = sample_core();
+            invalid.name = String::new();
+            assert_eq!(
+                contract.create_metadata(2, invalid, sample_ipfs(), [3u8; 32].into()),
+                Err(Error::RequiredFieldMissing)
+            );
+        }
+
+        #[ink::test]
+        fn test_non_owner_update_rejected_and_owner_update_versions() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            create_sample_metadata(&mut contract, 1);
+
+            // A non-owner may not update
+            test::set_caller::<DefaultEnvironment>(accounts.eve);
+            assert_eq!(
+                contract.update_metadata(
+                    1,
+                    sample_core(),
+                    sample_ipfs(),
+                    [9u8; 32].into(),
+                    "hostile edit".into(),
+                    None
+                ),
+                Err(Error::Unauthorized)
+            );
+
+            // The owner bumps the version with a change description
+            test::set_caller::<DefaultEnvironment>(accounts.bob);
+            assert_eq!(
+                contract.update_metadata(
+                    1,
+                    sample_core(),
+                    sample_ipfs(),
+                    [7u8; 32].into(),
+                    "renovation".into(),
+                    Some("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".into())
+                ),
+                Ok(2)
+            );
+
+            let history = contract.get_version_history(1, 1, 100);
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].version, 1);
+            assert_eq!(history[1].version, 2);
+            assert_eq!(history[1].change_description, "renovation");
+            assert_eq!(contract.current_version(1), Some(2));
+
+            // Unknown properties have no history
+            assert!(contract.get_version_history(99, 1, 100).is_empty());
+        }
+
+        #[ink::test]
+        fn test_paginated_version_history_reconstructs_full_history() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            create_sample_metadata(&mut contract, 1);
+
+            // Grow the history to 1_000 versions: `version` is monotonic and
+            // version entries are never removed, so this is the worst case the
+            // paginated getter has to deal with.
+            test::set_caller::<DefaultEnvironment>(accounts.bob);
+            for i in 2..=1_000u32 {
+                assert_eq!(
+                    contract.update_metadata(
+                        1,
+                        sample_core(),
+                        sample_ipfs(),
+                        [1u8; 32].into(),
+                        format!("update {}", i),
+                        None
+                    ),
+                    Ok(i)
+                );
+            }
+            assert_eq!(contract.current_version(1), Some(1_000));
+
+            // Page through the entire history in bounded chunks; the pages
+            // must reconstruct the full history in ascending version order.
+            let page_size = 100u32;
+            let mut from_version = 1u32;
+            let mut collected = Vec::new();
+            loop {
+                let page = contract.get_version_history(1, from_version, page_size);
+                if page.is_empty() {
+                    break;
+                }
+                assert!(page.len() as u32 <= page_size);
+                for (idx, entry) in page.iter().enumerate() {
+                    assert_eq!(
+                        entry.version,
+                        from_version + idx as u32,
+                        "pages must be contiguous and in order"
+                    );
+                }
+                collected.extend(page.iter().map(|e| e.version));
+                from_version = collected.last().expect("page is not empty") + 1;
+            }
+
+            assert_eq!(collected.len(), 1_000);
+            assert_eq!(collected, (1..=1_000).collect::<Vec<u32>>());
+
+            // A zero limit and an out-of-range start both return empty pages.
+            assert!(contract.get_version_history(1, 1, 0).is_empty());
+            assert!(contract.get_version_history(1, 1_001, 100).is_empty());
+        }
+
+        #[ink::test]
+        fn test_finalize_once_then_writes_rejected() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            create_sample_metadata(&mut contract, 1);
+
+            // Only owner/admin can finalize
+            test::set_caller::<DefaultEnvironment>(accounts.eve);
+            assert_eq!(contract.finalize_metadata(1), Err(Error::Unauthorized));
+
+            test::set_caller::<DefaultEnvironment>(accounts.bob);
+            assert_eq!(contract.finalize_metadata(1), Ok(()));
+            assert!(contract.get_metadata(1).unwrap().is_finalized);
+
+            // Finalizing again is rejected
+            assert_eq!(
+                contract.finalize_metadata(1),
+                Err(Error::MetadataAlreadyFinalized)
+            );
+
+            // All mutating paths are closed after finalization
+            assert_eq!(
+                contract.update_metadata(
+                    1,
+                    sample_core(),
+                    sample_ipfs(),
+                    [5u8; 32].into(),
+                    "x".into(),
+                    None
+                ),
+                Err(Error::MetadataAlreadyFinalized)
+            );
+            assert_eq!(
+                contract.add_custom_attribute(
+                    1,
+                    "key".into(),
+                    MetadataValue::Text("v".into()),
+                    false
+                ),
+                Err(Error::MetadataAlreadyFinalized)
+            );
+            assert_eq!(
+                contract.add_media_item(
+                    1,
+                    0,
+                    "ipfs://img".into(),
+                    "photo".into(),
+                    "image/png".into(),
+                    100,
+                    [6u8; 32].into()
+                ),
+                Err(Error::MetadataAlreadyFinalized)
+            );
+        }
+
+        #[ink::test]
+        fn test_media_limit_enforced_per_category() {
+            let mut contract = setup();
+            create_sample_metadata(&mut contract, 1);
+
+            // Shrink the per-category limit to one for easy testing
+            test::set_caller::<DefaultEnvironment>(
+                test::default_accounts::<DefaultEnvironment>().alice,
+            );
+            assert_eq!(contract.update_limits(50, 1, 50), Ok(()));
+            test::set_caller::<DefaultEnvironment>(
+                test::default_accounts::<DefaultEnvironment>().bob,
+            );
+
+            assert_eq!(
+                contract.add_media_item(
+                    1,
+                    0,
+                    "ipfs://img-1".into(),
+                    "front".into(),
+                    "image/png".into(),
+                    10,
+                    [1u8; 32].into()
+                ),
+                Ok(())
+            );
+            // Second image hits the limit; other categories are unaffected
+            assert_eq!(
+                contract.add_media_item(
+                    1,
+                    0,
+                    "ipfs://img-2".into(),
+                    "back".into(),
+                    "image/png".into(),
+                    10,
+                    [2u8; 32].into()
+                ),
+                Err(Error::SizeLimitExceeded)
+            );
+            assert_eq!(
+                contract.add_media_item(
+                    1,
+                    3,
+                    "ipfs://plan-1".into(),
+                    "plan".into(),
+                    "image/svg".into(),
+                    20,
+                    [3u8; 32].into()
+                ),
+                Ok(())
+            );
+
+            // Invalid category code is rejected
+            assert_eq!(
+                contract.add_media_item(
+                    1,
+                    9,
+                    "ipfs://x".into(),
+                    "?".into(),
+                    "application/octet-stream".into(),
+                    1,
+                    [4u8; 32].into()
+                ),
+                Err(Error::InvalidMetadata)
+            );
+
+            let media = contract.get_multimedia(1).unwrap();
+            assert_eq!(media.images.len(), 1);
+            assert_eq!(media.floor_plans.len(), 1);
+            assert!(media.videos.is_empty());
+        }
+
+        #[ink::test]
+        fn test_legal_document_verify_by_verifier_only() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            create_sample_metadata(&mut contract, 1);
+
+            test::set_caller::<DefaultEnvironment>(accounts.bob);
+            let document_id = contract
+                .add_legal_document(
+                    1,
+                    LegalDocType::Deed,
+                    "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".into(),
+                    [8u8; 32].into(),
+                    "Registry Office".into(),
+                    0,
+                    None,
+                )
+                .unwrap();
+
+            // Documents start unverified and cannot be verified by random users
+            let docs = contract.get_legal_documents(1);
+            assert_eq!(docs.len(), 1);
+            assert!(!docs[0].is_verified);
+            test::set_caller::<DefaultEnvironment>(accounts.eve);
+            assert_eq!(
+                contract.verify_legal_document(1, document_id),
+                Err(Error::Unauthorized)
+            );
+
+            // Admin can verify directly...
+            test::set_caller::<DefaultEnvironment>(accounts.alice);
+            assert_eq!(contract.verify_legal_document(1, document_id), Ok(()));
+            assert!(contract.get_legal_documents(1)[0].is_verified);
+
+            // ...and a registered verifier can too
+            let mut second = setup();
+            create_sample_metadata(&mut second, 2);
+            test::set_caller::<DefaultEnvironment>(accounts.bob);
+            let doc2 = second
+                .add_legal_document(
+                    2,
+                    LegalDocType::Title,
+                    "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".into(),
+                    [9u8; 32].into(),
+                    "Notary".into(),
+                    0,
+                    None,
+                )
+                .unwrap();
+            test::set_caller::<DefaultEnvironment>(accounts.alice);
+            second.add_verifier(accounts.charlie).unwrap();
+            test::set_caller::<DefaultEnvironment>(accounts.charlie);
+            assert_eq!(second.verify_legal_document(2, doc2), Ok(()));
+            assert!(second.get_legal_documents(2)[0].verified_by == Some(accounts.charlie));
+
+            // Unknown document ids are rejected
+            assert_eq!(
+                contract.verify_legal_document(1, 999),
+                Err(Error::DocumentNotFound)
+            );
+        }
+    }
+    #[cfg(test)]
+    mod regression_tests {
+        use ink::env::{test, DefaultEnvironment};
+
+        use super::*;
+
+        fn setup() -> AdvancedMetadataRegistry {
+            test::set_caller::<DefaultEnvironment>(
+                test::default_accounts::<DefaultEnvironment>().alice,
+            );
+            AdvancedMetadataRegistry::new()
+        }
+
+        fn core() -> CoreMetadata {
+            CoreMetadata {
+                name: "Harbor Loft".into(),
+                location: "Porto, PT".into(),
+                size_sqm: 120,
+                property_type: MetadataPropertyType::Commercial,
+                valuation: 500_000,
+                legal_description: "Leasehold unit".into(),
+                coordinates: None,
+                year_built: None,
+                bedrooms: None,
+                bathrooms: None,
+                zoning: None,
+            }
+        }
+
+        fn ipfs_with(cid: Option<&str>) -> IpfsResources {
+            IpfsResources {
+                metadata_cid: cid.map(String::from),
+                documents_cid: None,
+                images_cid: None,
+                legal_docs_cid: None,
+                virtual_tour_cid: None,
+                floor_plans_cid: None,
+            }
+        }
+
+        fn as_user(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        #[ink::test]
+        fn queries_on_unknown_property_are_empty_or_not_found() {
+            let contract = setup();
+            assert!(contract.get_metadata(7).is_none());
+            assert!(contract.get_core_metadata(7).is_none());
+            assert!(contract.get_multimedia(7).is_none());
+            assert!(contract.get_legal_documents(7).is_empty());
+            assert_eq!(contract.current_version(7), None);
+            assert_eq!(
+                contract.verify_content_hash(7, [0u8; 32].into()),
+                Err(Error::PropertyNotFound)
+            );
+            assert_eq!(contract.total_properties(), 0);
+        }
+
+        #[ink::test]
+        fn core_metadata_validation_rejects_bad_fields() {
+            let mut contract = setup();
+            let mut c = core();
+            c.location = String::new();
+            assert_eq!(
+                contract.create_metadata(1, c, ipfs_with(None), [1u8; 32].into()),
+                Err(Error::RequiredFieldMissing)
+            );
+            let mut c = core();
+            c.legal_description = String::new();
+            assert_eq!(
+                contract.create_metadata(1, c, ipfs_with(None), [1u8; 32].into()),
+                Err(Error::RequiredFieldMissing)
+            );
+            let mut c = core();
+            c.size_sqm = 0;
+            assert_eq!(
+                contract.create_metadata(1, c, ipfs_with(None), [1u8; 32].into()),
+                Err(Error::InvalidMetadata)
+            );
+            // Nothing was stored by the failed attempts.
+            assert_eq!(contract.total_properties(), 0);
+            assert!(contract.get_metadata(1).is_none());
+        }
+
+        #[ink::test]
+        fn ipfs_cid_format_is_enforced() {
+            let mut contract = setup();
+            for bad in ["", "Qm123", "zzzzzzzzzzzzzzzz", "bshort"] {
+                assert_eq!(
+                    contract.create_metadata(1, core(), ipfs_with(Some(bad)), [1u8; 32].into()),
+                    Err(Error::InvalidIpfsCid),
+                    "cid {bad:?}"
+                );
+            }
+            // CIDv0: "Qm" + 44 characters = 46.
+            let v0 = String::from("Qm") + &"a".repeat(44);
+            assert_eq!(v0.len(), 46);
+            assert_eq!(
+                contract.create_metadata(1, core(), ipfs_with(Some(v0.as_str())), [1u8; 32].into()),
+                Ok(())
+            );
+            // No CID at all is allowed.
+            assert_eq!(
+                contract.create_metadata(2, core(), ipfs_with(None), [2u8; 32].into()),
+                Ok(())
+            );
+        }
+
+        #[ink::test]
+        fn content_hash_verification_and_type_index() {
+            let mut contract = setup();
+            assert_eq!(
+                contract.create_metadata(5, core(), ipfs_with(None), [9u8; 32].into()),
+                Ok(())
+            );
+            assert_eq!(contract.verify_content_hash(5, [9u8; 32].into()), Ok(true));
+            assert_eq!(contract.verify_content_hash(5, [8u8; 32].into()), Ok(false));
+            assert_eq!(
+                contract.get_properties_by_type(MetadataPropertyType::Commercial),
+                vec![5]
+            );
+            assert!(contract
+                .get_properties_by_type(MetadataPropertyType::Land)
+                .is_empty());
+            assert_eq!(contract.get_core_metadata(5).unwrap().name, "Harbor Loft");
+        }
+
+        #[ink::test]
+        fn admin_functions_reject_non_admin_callers() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            assert_eq!(contract.admin(), accounts.alice);
+            as_user(accounts.bob);
+            assert_eq!(contract.add_verifier(accounts.charlie), Err(Error::Unauthorized));
+            assert_eq!(contract.remove_verifier(accounts.charlie), Err(Error::Unauthorized));
+            assert_eq!(contract.update_limits(1, 1, 1), Err(Error::Unauthorized));
+            as_user(accounts.alice);
+            assert_eq!(contract.add_verifier(accounts.charlie), Ok(()));
+            assert_eq!(contract.remove_verifier(accounts.charlie), Ok(()));
+        }
+
+        #[ink::test]
+        fn custom_attributes_respect_ownership_and_configured_limit() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            as_user(accounts.bob);
+            contract
+                .create_metadata(1, core(), ipfs_with(None), [1u8; 32].into())
+                .unwrap();
+            // Unrelated account is rejected; unknown property reports not found.
+            as_user(accounts.charlie);
+            assert_eq!(
+                contract.add_custom_attribute(1, "k".into(), MetadataValue::Number(1), false),
+                Err(Error::Unauthorized)
+            );
+            assert_eq!(
+                contract.add_custom_attribute(99, "k".into(), MetadataValue::Number(1), false),
+                Err(Error::PropertyNotFound)
+            );
+            // Admin lowers the limit to one attribute.
+            as_user(accounts.alice);
+            contract.update_limits(1, 100, 50).unwrap();
+            // The owner adds one attribute, the second exceeds the limit.
+            as_user(accounts.bob);
+            assert_eq!(
+                contract.add_custom_attribute(1, "a".into(), MetadataValue::Boolean(true), true),
+                Ok(())
+            );
+            assert_eq!(
+                contract.add_custom_attribute(1, "b".into(), MetadataValue::Number(2), false),
+                Err(Error::SizeLimitExceeded)
+            );
+            assert_eq!(contract.get_metadata(1).unwrap().custom_attributes.len(), 1);
+            // The admin may also write to a property it does not own.
+            as_user(accounts.alice);
+            contract.update_limits(5, 100, 50).unwrap();
+            assert_eq!(
+                contract.add_custom_attribute(1, "c".into(), MetadataValue::Date(3), false),
+                Ok(())
+            );
+        }
+
+        #[ink::test]
+        fn finalize_requires_owner_or_admin() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            as_user(accounts.bob);
+            contract
+                .create_metadata(1, core(), ipfs_with(None), [1u8; 32].into())
+                .unwrap();
+            as_user(accounts.charlie);
+            assert_eq!(contract.finalize_metadata(1), Err(Error::Unauthorized));
+            assert_eq!(contract.finalize_metadata(404), Err(Error::PropertyNotFound));
+            as_user(accounts.bob);
+            assert_eq!(contract.finalize_metadata(1), Ok(()));
+            assert!(contract.get_metadata(1).unwrap().is_finalized);
+        }
+    }
 }

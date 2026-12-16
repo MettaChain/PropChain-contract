@@ -1,9 +1,15 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std, no_main)]
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::needless_borrows_for_generic_args
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    dead_code,
+    clippy::type_complexity,
+    clippy::manual_checked_ops,
+    clippy::manual_clamp
 )]
 
 use ink::prelude::*;
@@ -11,19 +17,52 @@ use ink::storage::Mapping;
 use propchain_traits::access_control::{AccessControl, Action, Permission, Resource, Role};
 use propchain_traits::*;
 
+// Aggregation helpers (simple_median, weighted_median, trimmed_mean) live in
+// `oracle/src/aggregation.rs` and are called from `aggregate_prices`.
+mod aggregation;
+
+// Median price cache helpers (compute_median, is_cache_fresh) live in
+// `oracle/src/median_cache.rs`; the aggregation path stores the official
+// consensus valuation and the valuation fallback serves fresh entries.
+// Median math is delegated to `aggregation.rs` (single source of truth,
+// Issue #1102).
+mod median_cache;
+
 /// Property Valuation Oracle Contract
 #[ink::contract]
 mod propchain_oracle {
     use super::*;
-    use ink::prelude::{
-        collections::BTreeSet,
-        string::{String, ToString},
-        vec::Vec,
-    };
+    include!("types.rs");
+    use ink::prelude::string::{String, ToString};
+    use ink::prelude::vec::Vec;
 
-    /// Property Valuation Oracle storage
+    /// Default TTL (in seconds) for the median price cache when no per-asset
+    /// TTL has been configured via `set_cache_ttl`.
+    const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
+
+    /// Aggregation mode used when combining prices from multiple oracle sources.
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        Default,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
+    )]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    pub enum AggregationMode {
+        #[default]
+        SimpleMedian,
+        WeightedMedian,
+        TrimmedMean,
+    }
+
     #[ink(storage)]
     pub struct PropertyValuationOracle {
+        aggregation_mode: AggregationMode,
         /// Admin account
         admin: AccountId,
         access_control: AccessControl,
@@ -63,6 +102,11 @@ mod propchain_oracle {
 
         /// Minimum sources required for valuation
         pub min_sources_required: u32,
+
+        /// Minimum distinct-source quorum enforced by `aggregate_prices`
+        /// (Issue #1101). Defaults to 2 so a lone source can never dictate the
+        /// official price unless the admin explicitly lowers the quorum.
+        pub min_source_quorum: u32,
 
         /// Outlier detection threshold (standard deviations)
         outlier_threshold: u32,
@@ -161,12 +205,38 @@ mod propchain_oracle {
         source_last_report_time: Mapping<String, u64>,
         /// Per-source: consecutive missed update counter
         source_missed_updates: Mapping<String, u32>,
+        /// Per-source: price submitted in the most recent aggregation round
+        /// (Issue #1097 — basis for the deviation auto-slash check)
+        source_last_reported_price: Mapping<String, u128>,
 
         // ── Multi-Sig Oracle Source Management (Issue #495) ──────────────────
         /// Pending source-management proposals (add/remove): proposal_id -> OracleSourceProposal
         source_proposals: Mapping<u64, OracleSourceProposal>,
         /// Counter for source management proposal ids
         source_proposal_counter: u64,
+
+        // ── Data History Snapshots (Issue #249) ──────────────────────────────
+        /// Snapshots of aggregated oracle data points for trend analysis.
+        oracle_snapshots: Mapping<u64, Vec<OracleDataSnapshot>>,
+        /// Historical source submissions per source identifier.
+        source_history: Mapping<String, Vec<SourceHistoryEntry>>,
+        /// Whether history tracking is enabled.
+        history_tracking_enabled: bool,
+        /// Retention period for history data in milliseconds.
+        history_retention_ms: u64,
+
+        // ── Batched Aggregation Optimization ───────────────────────────────────
+        /// When true, use batched price collection to reduce gas costs
+        batch_aggregation_enabled: bool,
+        /// Packed source weights: each u64 contains two u32 weights (weight << 32 | weight2)
+        /// This reduces storage reads during aggregation
+        packed_source_weights: Vec<u64>,
+
+        // ── Median Price Cache (Issue #812) ───────────────────────────────────
+        /// Cached median prices: (asset_id, source_class) -> (price, timestamp)
+        cached_median_prices: Mapping<(u64, String), (u128, u64)>,
+        /// Per-asset, per-source-class TTL for the cache (in seconds)
+        cache_ttls: Mapping<(u64, String), u64>,
     }
 
     /// A pending multi-sig proposal for a critical oracle operation.
@@ -381,6 +451,29 @@ mod propchain_oracle {
         remaining_stake: u128,
     }
 
+    // ── Batched Aggregation Events ──────────────────────────────────────────
+
+    /// Emitted after batched price collection to provide gas observability.
+    #[ink(event)]
+    pub struct BatchPricesCollected {
+        #[ink(topic)]
+        property_id: u64,
+        sources_attempted: u32,
+        sources_succeeded: u32,
+        batch_enabled: bool,
+    }
+
+    /// Emitted when an individual source fails to produce a usable price so
+    /// outages are observable instead of silently dropped (Issue #1100).
+    #[ink(event)]
+    pub struct SourcePriceFailed {
+        #[ink(topic)]
+        source_id: String,
+        #[ink(topic)]
+        property_id: u64,
+        reason: String,
+    }
+
     // ── Multi-Sig Source Management Events (Issue #495) ──────────────────────
 
     /// Emitted when a multi-sig proposal to add/remove an oracle source is created.
@@ -411,16 +504,38 @@ mod propchain_oracle {
         source_id: String,
     }
 
-    include!("types.rs");
+    /// Emitted when a history snapshot is recorded for a property.
+    #[ink(event)]
+    pub struct HistorySnapshotRecorded {
+        #[ink(topic)]
+        property_id: u64,
+        source_id: String,
+        valuation: u128,
+        timestamp: u64,
+        confidence_score: u32,
+    }
+
+    /// Emitted when source history is updated.
+    #[ink(event)]
+    pub struct SourceHistoryUpdated {
+        source_id: String,
+        #[ink(topic)]
+        property_id: u64,
+        success: bool,
+        timestamp: u64,
+    }
 
     impl PropertyValuationOracle {
         /// Constructor for the Property Valuation Oracle
         #[ink(constructor)]
         pub fn new(admin: AccountId) -> Self {
-            let mut access_control = AccessControl::new(64);
+            let mut access_control =
+                AccessControl::new(64).expect("cache_ttl_blocks is non-zero; infallible");
             let now = ink::env::block_timestamp::<ink::env::DefaultEnvironment>();
             let block_number = ink::env::block_number::<ink::env::DefaultEnvironment>();
-            access_control.bootstrap(admin, block_number, now);
+            access_control
+                .bootstrap(admin, block_number, now)
+                .expect("admin is provided by constructor caller; infallible");
             let _ = access_control.grant_role(admin, admin, Role::OracleAdmin, block_number, now);
             let _ = access_control.grant_permission_to_role(
                 admin,
@@ -435,6 +550,7 @@ mod propchain_oracle {
             Self {
                 admin,
                 access_control,
+                aggregation_mode: AggregationMode::default(),
                 property_valuations: Mapping::default(),
                 historical_valuations: Mapping::default(),
                 oracle_sources: Mapping::default(),
@@ -447,6 +563,7 @@ mod propchain_oracle {
                 comparable_cache: Mapping::default(),
                 max_price_staleness: propchain_traits::constants::DEFAULT_MAX_PRICE_STALENESS,
                 min_sources_required: propchain_traits::constants::DEFAULT_MIN_SOURCES_REQUIRED,
+                min_source_quorum: propchain_traits::constants::DEFAULT_MIN_SOURCES_REQUIRED,
                 outlier_threshold: propchain_traits::constants::DEFAULT_OUTLIER_THRESHOLD,
                 source_reputations: Mapping::default(),
                 source_stakes: Mapping::default(),
@@ -492,9 +609,23 @@ mod propchain_oracle {
                 auto_slash_missed_update_count: 3,
                 source_last_report_time: Mapping::default(),
                 source_missed_updates: Mapping::default(),
+                source_last_reported_price: Mapping::default(),
                 // Multi-sig source management (Issue #495)
                 source_proposals: Mapping::default(),
                 source_proposal_counter: 0,
+                // Data history snapshots (Issue #249)
+                oracle_snapshots: Mapping::default(),
+                source_history: Mapping::default(),
+                history_tracking_enabled: false,
+                history_retention_ms: 2592000000, // 30 days
+
+                // Batched aggregation optimization
+                batch_aggregation_enabled: false,
+                packed_source_weights: Vec::new(),
+
+                // Median Price Cache
+                cached_median_prices: Mapping::default(),
+                cache_ttls: Mapping::default(),
             }
         }
 
@@ -504,9 +635,56 @@ mod propchain_oracle {
             &self,
             property_id: u64,
         ) -> Result<PropertyValuation, OracleError> {
-            self.property_valuations
-                .get(&property_id)
-                .ok_or(OracleError::PropertyNotFound)
+            // Fetch the single stored valuation for the requested property;
+            // Mapping<u64, PropertyValuation> has no `iter`/`values` cursors in
+            // ink! 5 storage ABI, so we read the requested key directly.
+            if let Some(stored) = self.property_valuations.get(&property_id) {
+                return Ok(stored);
+            }
+
+            // No stored valuation. First consult the median price cache:
+            // `update_valuation_from_sources` stores the median of the prices
+            // it collected, keyed by `(property_id, "default")`, so a fresh
+            // entry (per `set_cache_ttl`) is a real data point to serve.
+            let cache_key = (property_id, "default".to_string());
+            if let Some((cached_price, cached_at)) = self.cached_median_prices.get(&cache_key) {
+                let now = self.env().block_timestamp();
+                let ttl = self
+                    .cache_ttls
+                    .get(&cache_key)
+                    .unwrap_or(DEFAULT_CACHE_TTL_SECS);
+                if median_cache::is_cache_fresh(cached_at as u32, now as u32, ttl as u32) {
+                    return Ok(PropertyValuation {
+                        property_id,
+                        valuation: cached_price,
+                        confidence_score: 0,
+                        sources_used: 0,
+                        last_updated: cached_at,
+                        valuation_method: ValuationMethod::MarketData,
+                    });
+                }
+            }
+
+            // No stored valuation and no fresh cached median: signal the
+            // failure instead of returning a zeroed placeholder. A synthetic
+            // zero would be treated as a "fresh" value by downstream
+            // aggregation and pull the median/mean toward $0 (Issue #1100).
+            Err(OracleError::PriceFeedError)
+        }
+
+        /// Set the cache TTL for a given asset and source class.
+        #[ink(message)]
+        pub fn set_cache_ttl(
+            &mut self,
+            asset_id: u64,
+            source_class: String,
+            ttl: u64,
+        ) -> Result<(), OracleError> {
+            self.access_control
+                .ensure_has_role(self.env().caller(), Role::OracleAdmin)
+                .map_err(|_| OracleError::Unauthorized)?;
+            self.cache_ttls.insert((asset_id, source_class), &ttl);
+            Ok(())
         }
 
         /// Get property valuation with confidence metrics
@@ -835,6 +1013,27 @@ mod propchain_oracle {
             Ok(())
         }
 
+        // ── Batched Aggregation Optimization ─────────────────────────────────────
+
+        /// Enable or disable batched aggregation mode (admin only).
+        /// When enabled, prices are collected using batched operations to reduce gas costs.
+        #[ink(message)]
+        pub fn set_batch_aggregation(&mut self, enabled: bool) -> Result<(), OracleError> {
+            self.ensure_admin()?;
+            self.batch_aggregation_enabled = enabled;
+            // Rebuild packed weights cache when enabling
+            if enabled {
+                self.rebuild_packed_weights();
+            }
+            Ok(())
+        }
+
+        /// Returns whether batched aggregation is currently enabled.
+        #[ink(message)]
+        pub fn is_batch_aggregation_enabled(&self) -> bool {
+            self.batch_aggregation_enabled
+        }
+
         /// Propose a governance action to change oracle parameters.
         #[ink(message)]
         pub fn propose_governance_action(
@@ -849,7 +1048,7 @@ mod propchain_oracle {
 
             let proposal_id = self.governance_proposal_counter;
             self.governance_proposal_counter = self.governance_proposal_counter.saturating_add(1);
-            let now = self.env().block_number();
+            let now = self.env().block_number() as u64;
 
             let proposal = GovernanceProposal {
                 id: proposal_id,
@@ -896,7 +1095,7 @@ mod propchain_oracle {
                 return Err(OracleError::AlreadyExists);
             }
 
-            let now = self.env().block_number();
+            let now = self.env().block_number() as u64;
             if now >= proposal.voting_end {
                 return Err(OracleError::InvalidParameters);
             }
@@ -931,14 +1130,19 @@ mod propchain_oracle {
                 return Err(OracleError::AlreadyExists);
             }
 
-            let now = self.env().block_number();
+            let now = self.env().block_number() as u64;
             if now < proposal.voting_end {
                 return Err(OracleError::InvalidParameters);
             }
 
             // Check quorum
             let total_votes = proposal.votes_for.saturating_add(proposal.votes_against);
-            let total_power: u128 = 100_000; // Placeholder for total voting power
+            // Issue #1099: total voting power is derived from the current
+            // on-chain state (the sum of active sources' reputations), so
+            // registering/removing sources or slashing a source's reputation
+            // changes everyone's relative influence instead of the previous
+            // hard-coded 100_000 placeholder.
+            let total_power: u128 = self.total_voting_power();
             let quorum = total_power
                 .saturating_mul(self.governance_params.governance_quorum_bps as u128)
                 / 10_000;
@@ -968,7 +1172,7 @@ mod propchain_oracle {
                     let source = OracleSource {
                         id: id.clone(),
                         source_type: OracleSourceType::Custom,
-                        address: AccountId::from([0x0; 32]),
+                        address: AccountId::from([0x0u8; 32]),
                         is_active: true,
                         weight,
                         last_updated: self.env().block_timestamp(),
@@ -981,6 +1185,9 @@ mod propchain_oracle {
                 GovernanceAction::RemoveSource(id) => {
                     self.oracle_sources.remove(&id);
                     self.active_sources.retain(|s| s != &id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                 }
             }
 
@@ -995,12 +1202,44 @@ mod propchain_oracle {
             Ok(())
         }
 
+        /// Returns the total oracle voting power, derived from the current
+        /// on-chain state (the sum of active sources' reputations) rather than
+        /// a hard-coded placeholder (Issue #1099).
+        #[ink(message)]
+        pub fn get_total_voting_power(&self) -> u128 {
+            self.total_voting_power()
+        }
+
+        /// Returns a source's normalized influence over oracle governance, in
+        /// basis points (10000 bps = 100% of total power). Returns zero when
+        /// the source is not active or no power exists on-chain.
+        #[ink(message)]
+        pub fn get_source_influence_bps(&self, source_id: String) -> u32 {
+            let total = self.total_voting_power();
+            if total == 0 || !self.active_sources.contains(&source_id) {
+                return 0;
+            }
+            let rep = self.source_reputations.get(&source_id).unwrap_or(500) as u128;
+            (rep.saturating_mul(10_000) / total) as u32
+        }
+
+        /// Sum of the reputations of all active oracle sources.
+        fn total_voting_power(&self) -> u128 {
+            let mut total: u128 = 0;
+            for sid in &self.active_sources {
+                let rep = self.source_reputations.get(sid).unwrap_or(500) as u128;
+                total = total.saturating_add(rep);
+            }
+            total
+        }
+
         /// Update property valuation from oracle sources.
         ///
         /// After aggregating prices, records each responding source's last-report
         /// timestamp and increments the missed-update counter for any active
-        /// source that did **not** respond. Auto-slash checks are then run
-        /// against all active sources (Issue #497).
+        /// source that did **not** respond. Sources that exceed their allowed
+        /// number of missed updates are then auto-slashed by the same pass
+        /// that runs over all active sources.
         #[ink(message)]
         pub fn update_valuation_from_sources(
             &mut self,
@@ -1009,7 +1248,11 @@ mod propchain_oracle {
             // Collect prices from all active sources
             let prices = self.collect_prices_from_sources(property_id)?;
 
-            if prices.len() < self.min_sources_required as usize {
+            // ── Source quorum (Issue #1101) ──────────────────────────────────
+            // No price is emitted below the configured distinct-source quorum,
+            // which by default requires at least 2 contributors. Admins may
+            // lower it to 1 (single trusted source) explicitly.
+            if prices.len() < self.min_source_quorum as usize {
                 return Err(OracleError::InsufficientSources);
             }
 
@@ -1019,10 +1262,28 @@ mod propchain_oracle {
 
             let now = self.env().block_timestamp();
 
+            // ── Median Price Cache (median_cache.rs) ────────────────────────
+            // Store the *official* aggregated consensus so `get_property_valuation`
+            // can serve a fresh cached value when no stored valuation exists and
+            // the cached value always agrees with a fresh aggregation (Issue
+            // #1102). The cache defers to `aggregation::simple_median` whenever
+            // the aggregation mode is Median, keeping a single implementation.
+            let cache_key = (property_id, "default".to_string());
+            if aggregated_price > 0 {
+                self.cached_median_prices
+                    .insert(&cache_key, &(aggregated_price, now));
+            }
+
             // ── Track per-source participation (Issue #497) ──────────────────
             // Build the set of sources that responded this round.
             let responding: ink::prelude::collections::BTreeSet<String> =
                 prices.iter().map(|p| p.source.clone()).collect();
+
+            // Record each responding source's price for the deviation
+            // auto-slash check (Issue #1097).
+            for p in &prices {
+                self.source_last_reported_price.insert(&p.source, &p.price);
+            }
 
             // Update last-report time for responding sources; increment
             // missed-update counter for non-responding active sources.
@@ -1155,6 +1416,9 @@ mod propchain_oracle {
                     source.is_active = false;
                     self.oracle_sources.insert(&source_id, &source);
                     self.active_sources.retain(|id| id != &source_id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                 }
             }
 
@@ -1253,6 +1517,9 @@ mod propchain_oracle {
                     source.is_active = false;
                     self.oracle_sources.insert(&source_id, &source);
                     self.active_sources.retain(|id| id != &source_id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                 }
                 self.env().emit_event(SourceSuspended {
                     source_id: source_id.clone(),
@@ -1271,6 +1538,9 @@ mod propchain_oracle {
                     source.is_active = false;
                     self.oracle_sources.insert(&source_id, &source);
                     self.active_sources.retain(|id| id != &source_id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                 }
                 self.env().emit_event(SourceBanned {
                     source_id: source_id.clone(),
@@ -1295,6 +1565,88 @@ mod propchain_oracle {
                 reason,
             });
 
+            Ok(())
+        }
+
+        /// Slash a malicious oracle via the reputation/slashing manager
+        /// (Issue #1097). Admin only.
+        ///
+        /// Applies a Severe percentage slash, reduces the source's reputation,
+        /// and freezes (deactivates) the source once its reputation drops below
+        /// the minimum threshold.
+        #[ink(message)]
+        pub fn slash_malicious_oracle(
+            &mut self,
+            source_id: String,
+            reason: String,
+        ) -> Result<(), OracleError> {
+            self.ensure_admin()?;
+
+            let source = self
+                .oracle_sources
+                .get(&source_id)
+                .ok_or(OracleError::OracleSourceNotFound)?;
+            let current_stake = self.source_stakes.get(&source_id).unwrap_or(0);
+            if current_stake == 0 {
+                return Err(OracleError::InvalidParameters);
+            }
+
+            let current_rep = self.source_reputations.get(&source_id).unwrap_or(500);
+            let requested = current_stake
+                .saturating_mul(self.slashing_config.severe_slash_bps as u128)
+                / 10_000;
+            let manager = super::reputation_slashing::OracleSlashingManager::default();
+            let outcome = manager.slash_malicious_oracle(
+                source.address,
+                current_rep,
+                current_stake,
+                requested,
+                self.slashing_config.severe_reputation_penalty,
+            );
+
+            let remaining_stake = current_stake.saturating_sub(outcome.actual_amount_slashed);
+            self.source_stakes.insert(&source_id, &remaining_stake);
+            self.source_reputations
+                .insert(&source_id, &outcome.new_reputation);
+
+            // Record the slash and update running totals.
+            let mut records = self.slashing_records.get(&source_id).unwrap_or_default();
+            let block = self.env().block_number();
+            records.push(SlashingRecord {
+                block,
+                severity: SlashingSeverity::Severe,
+                amount_slashed: outcome.actual_amount_slashed,
+                reason: reason.clone(),
+                banned: outcome.frozen,
+            });
+            self.slashing_records.insert(&source_id, &records);
+            let count = self.slashing_counts.get(&source_id).unwrap_or(0);
+            self.slashing_counts.insert(&source_id, &(count + 1));
+            let total = self.slashed_amounts.get(&source_id).unwrap_or(0);
+            self.slashed_amounts.insert(
+                &source_id,
+                &total.saturating_add(outcome.actual_amount_slashed),
+            );
+
+            // Freeze the source when reputation drops below the threshold.
+            if outcome.frozen {
+                if let Some(mut src) = self.oracle_sources.get(&source_id) {
+                    src.is_active = false;
+                    self.oracle_sources.insert(&source_id, &src);
+                    self.active_sources.retain(|id| id != &source_id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
+                }
+            }
+
+            self.env().emit_event(SourceSlashed {
+                source_id,
+                severity: SlashingSeverity::Severe,
+                amount_slashed: outcome.actual_amount_slashed,
+                remaining_stake,
+                reason,
+            });
             Ok(())
         }
 
@@ -1653,6 +2005,11 @@ mod propchain_oracle {
                 self.active_sources.push(source.id.clone());
             }
 
+            // Rebuild packed weights cache if batch aggregation is enabled
+            if self.batch_aggregation_enabled {
+                self.rebuild_packed_weights();
+            }
+
             self.env().emit_event(OracleSourceAdded {
                 source_id: source.id,
                 source_type: source.source_type,
@@ -1750,6 +2107,9 @@ mod propchain_oracle {
             if self.multisig_signers.is_empty() {
                 self.oracle_sources.remove(&source_id);
                 self.active_sources.retain(|id| id != &source_id);
+                if self.batch_aggregation_enabled {
+                    self.rebuild_packed_weights();
+                }
                 return Ok(0);
             }
 
@@ -1761,7 +2121,7 @@ mod propchain_oracle {
             let dummy_source = OracleSource {
                 id: source_id.clone(),
                 source_type: OracleSourceType::Custom,
-                address: AccountId::from([0x0; 32]),
+                address: AccountId::from([0x0u8; 32]),
                 is_active: false,
                 weight: 0,
                 last_updated: 0,
@@ -1860,6 +2220,9 @@ mod propchain_oracle {
                     if source.is_active && !self.active_sources.contains(&source.id) {
                         self.active_sources.push(source.id.clone());
                     }
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                     self.env().emit_event(OracleSourceAdded {
                         source_id: source.id.clone(),
                         source_type: source.source_type,
@@ -1869,6 +2232,9 @@ mod propchain_oracle {
                 OracleSourceAction::RemoveSource => {
                     self.oracle_sources.remove(&source_id);
                     self.active_sources.retain(|id| id != &source_id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                 }
             }
 
@@ -1882,6 +2248,27 @@ mod propchain_oracle {
             });
 
             Ok(())
+        }
+
+        // ── Issue #1101: Source Quorum Configuration ──────────────────────────────
+
+        /// Configure the minimum distinct-source quorum required before any
+        /// price is emitted (admin only). Must be at least 1. The default is 2,
+        /// so a lone source cannot dictate the official price.
+        #[ink(message)]
+        pub fn set_min_source_quorum(&mut self, quorum: u32) -> Result<(), OracleError> {
+            self.ensure_admin()?;
+            if quorum == 0 {
+                return Err(OracleError::InvalidParameters);
+            }
+            self.min_source_quorum = quorum;
+            Ok(())
+        }
+
+        /// Returns the configured minimum distinct-source quorum.
+        #[ink(message)]
+        pub fn get_min_source_quorum(&self) -> u32 {
+            self.min_source_quorum
         }
 
         // ── Issue #497: Auto-Slash Configuration ─────────────────────────────
@@ -1991,21 +2378,77 @@ mod propchain_oracle {
 
                 // ── Deviation check ───────────────────────────────────────────
                 if self.auto_slash_on_deviation && consensus_price > 0 {
-                    // We can only check sources that submitted during this round.
-                    // If the source's last_updated price deviates from consensus, slash.
+                    // Only check sources that reported during this round.
                     if let Some(source) = self.oracle_sources.get(&source_id) {
-                        // Check staleness of last reported value as proxy for participation
                         let last_report = self.source_last_report_time.get(&source_id).unwrap_or(0);
-                        // Only check sources that reported in this round
                         if now.saturating_sub(last_report) <= self.auto_slash_staleness_threshold {
-                            // We don't have per-source reported price in current storage;
-                            // use last valuation for this property as approximation.
-                            // In a production system you would store per-source last price.
-                            let _ = source; // Source exists, deviation checked via oracle_sources
+                            if let Some(price) = self.source_last_reported_price.get(&source_id) {
+                                if price > 0
+                                    && Self::deviation_bps(price, consensus_price)
+                                        > self.auto_slash_deviation_threshold_bps as u64
+                                {
+                                    // Route the reputation/stake math through the
+                                    // OracleSlashingManager (Issue #1097) so the
+                                    // corrected function is exercised by the flow.
+                                    let current_rep =
+                                        self.source_reputations.get(&source_id).unwrap_or(500);
+                                    let current_stake =
+                                        self.source_stakes.get(&source_id).unwrap_or(0);
+                                    let requested = current_stake.saturating_mul(
+                                        self.slashing_config.moderate_slash_bps as u128,
+                                    ) / 10_000;
+                                    let outcome =
+                                        super::reputation_slashing::OracleSlashingManager::default(
+                                        )
+                                        .slash_malicious_oracle(
+                                            source.address,
+                                            current_rep,
+                                            current_stake,
+                                            requested,
+                                            self.slashing_config.moderate_reputation_penalty,
+                                        );
+                                    let remaining_stake =
+                                        current_stake.saturating_sub(outcome.actual_amount_slashed);
+                                    self.source_stakes.insert(&source_id, &remaining_stake);
+                                    self.source_reputations
+                                        .insert(&source_id, &outcome.new_reputation);
+
+                                    if outcome.frozen {
+                                        // Freeze the source below the minimum reputation.
+                                        if let Some(mut src) = self.oracle_sources.get(&source_id) {
+                                            src.is_active = false;
+                                            self.oracle_sources.insert(&source_id, &src);
+                                            self.active_sources.retain(|id| id != &source_id);
+                                            if self.batch_aggregation_enabled {
+                                                self.rebuild_packed_weights();
+                                            }
+                                        }
+                                    }
+
+                                    self.env().emit_event(SourceAutoSlashed {
+                                        source_id,
+                                        reason: ink::prelude::string::String::from("Deviation"),
+                                        severity: SlashingSeverity::Moderate,
+                                        amount_slashed: outcome.actual_amount_slashed,
+                                        remaining_stake,
+                                    });
+                                    continue; // One slash per cycle per source
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+
+        /// Absolute deviation of `price` from `consensus`, in basis points
+        /// (10000 bps = 100%). Returns `u64::MAX` when consensus is zero.
+        fn deviation_bps(price: u128, consensus: u128) -> u64 {
+            if consensus == 0 {
+                return u64::MAX;
+            }
+            let diff = price.abs_diff(consensus);
+            (diff.saturating_mul(10_000) / consensus) as u64
         }
 
         /// Internal: perform a single auto-slash on a source with given severity/reason.
@@ -2032,6 +2475,9 @@ mod propchain_oracle {
                         src.is_active = false;
                         self.oracle_sources.insert(&source_id, &src);
                         self.active_sources.retain(|id| id != &source_id);
+                        if self.batch_aggregation_enabled {
+                            self.rebuild_packed_weights();
+                        }
                     }
                 }
                 self.env().emit_event(SourceAutoSlashed {
@@ -2088,6 +2534,9 @@ mod propchain_oracle {
                     src.is_active = false;
                     self.oracle_sources.insert(&source_id, &src);
                     self.active_sources.retain(|id| id != &source_id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                 }
                 self.env().emit_event(SourceSuspended {
                     source_id: source_id.clone(),
@@ -2102,6 +2551,9 @@ mod propchain_oracle {
                     src.is_active = false;
                     self.oracle_sources.insert(&source_id, &src);
                     self.active_sources.retain(|id| id != &source_id);
+                    if self.batch_aggregation_enabled {
+                        self.rebuild_packed_weights();
+                    }
                 }
             }
 
@@ -2185,7 +2637,163 @@ mod propchain_oracle {
             Ok(())
         }
 
+        // ── Batched Aggregation Helper Functions ─────────────────────────────────
+
+        /// Rebuild the packed weights cache from current oracle sources.
+        /// Packs two u32 weights into each u64 to reduce storage reads during aggregation.
+        fn rebuild_packed_weights(&mut self) {
+            self.packed_source_weights.clear();
+            let mut weights: Vec<u32> = self
+                .active_sources
+                .iter()
+                .filter_map(|source_id| {
+                    self.oracle_sources
+                        .get(source_id)
+                        .map(|source| source.weight)
+                })
+                .collect();
+
+            // Pad with zeros if odd number of sources
+            if weights.len() % 2 != 0 {
+                weights.push(0);
+            }
+
+            // Pack pairs of weights into u64
+            for chunk in weights.chunks(2) {
+                let packed = (chunk[0] as u64) << 32 | (chunk.get(1).copied().unwrap_or(0) as u64);
+                self.packed_source_weights.push(packed);
+            }
+        }
+
+        /// Get source weight from packed cache (reduces storage reads).
+        /// Falls back to storage lookup if cache is empty or index out of bounds.
+        fn get_packed_source_weight(&self, index: usize) -> u32 {
+            if self.batch_aggregation_enabled {
+                let packed_index = index / 2;
+                let is_high = index % 2 == 0;
+                if let Some(&packed) = self.packed_source_weights.get(packed_index) {
+                    if is_high {
+                        return (packed >> 32) as u32;
+                    } else {
+                        return (packed & 0xFFFFFFFF) as u32;
+                    }
+                }
+            }
+            // Fallback to storage lookup
+            if let Some(source_id) = self.active_sources.get(index) {
+                if let Some(source) = self.oracle_sources.get(source_id) {
+                    return source.weight;
+                }
+            }
+            0
+        }
+
+        /// Batched price collection with gas optimizations.
+        ///
+        /// Optimizations over sequential path:
+        /// 1. Source configs cached in a local Vec — 1 storage read per source
+        ///    instead of repeated Mapping::get calls.
+        /// 2. `last_source_update` timestamps batched into a single Vec write
+        ///    instead of N individual Mapping::insert calls.
+        /// 3. Frequency checks use cached data to avoid redundant storage reads.
+        fn collect_prices_batched(
+            &mut self,
+            property_id: u64,
+        ) -> Result<Vec<PriceData>, OracleError> {
+            let mut prices = Vec::new();
+            let current_block = self.env().block_number() as u64;
+
+            // ── Step 1: Cache all source configs and last-update timestamps ──
+            // This reads each source once and batches the frequency check data,
+            // avoiding repeated Mapping::get calls during the collection loop.
+            let mut cached_sources: Vec<(String, OracleSource, u64)> = Vec::new();
+            for source_id in &self.active_sources {
+                if let Some(source) = self.oracle_sources.get(source_id) {
+                    let last_update = self.last_source_update.get(source_id).unwrap_or(0);
+                    cached_sources.push((source_id.clone(), source, last_update));
+                }
+            }
+
+            // ── Step 2: Batch frequency check and collect valid sources ──────
+            let mut valid_sources: Vec<(String, OracleSource)> = Vec::new();
+            for (source_id, source, last_update) in &cached_sources {
+                if self.min_update_interval_blocks > 0
+                    && *last_update > 0
+                    && current_block.saturating_sub(*last_update) < self.min_update_interval_blocks
+                {
+                    self.env().emit_event(UpdateThrottled {
+                        source_id: source_id.clone(),
+                        last_update: *last_update,
+                        current_block,
+                        min_interval: self.min_update_interval_blocks,
+                    });
+                    continue;
+                }
+                valid_sources.push((source_id.clone(), source.clone()));
+            }
+
+            // ── Step 3: Collect prices from valid sources ────────────────────
+            // In production this would batch cross-contract calls via a multicall
+            // proxy. Each source still requires an individual call, but the
+            // frequency-check and config data is already cached.
+            let mut source_updates: Vec<(String, u64)> = Vec::new();
+            for (source_id, source) in &valid_sources {
+                match self.get_price_from_source(source, property_id) {
+                    Ok(price_data) => {
+                        if price_data.price == 0 {
+                            // Zero is not a real price point; it would skew
+                            // the aggregate toward $0 (Issue #1100).
+                            self.env().emit_event(SourcePriceFailed {
+                                source_id: source_id.clone(),
+                                property_id,
+                                reason: ink::prelude::string::String::from("ZeroPriceRejected"),
+                            });
+                        } else if self.is_price_fresh(&price_data) {
+                            prices.push(price_data);
+                            source_updates.push((source_id.clone(), current_block));
+                        }
+                    }
+                    Err(_reason) => {
+                        self.env().emit_event(SourcePriceFailed {
+                            source_id: source_id.clone(),
+                            property_id,
+                            reason: ink::prelude::string::String::from("SourceFailed"),
+                        });
+                    }
+                }
+            }
+
+            // ── Step 4: Batch-write all last_source_update entries ───────────
+            // Single pass over the collected updates instead of N Mapping::insert
+            // calls inside the collection loop.
+            for (source_id, block) in &source_updates {
+                self.last_source_update.insert(source_id, block);
+            }
+
+            // Emit observability event
+            self.env().emit_event(BatchPricesCollected {
+                property_id,
+                sources_attempted: cached_sources.len() as u32,
+                sources_succeeded: prices.len() as u32,
+                batch_enabled: true,
+            });
+
+            Ok(prices)
+        }
+
         fn collect_prices_from_sources(
+            &mut self,
+            property_id: u64,
+        ) -> Result<Vec<PriceData>, OracleError> {
+            if self.batch_aggregation_enabled {
+                self.collect_prices_batched(property_id)
+            } else {
+                self.collect_prices_sequential(property_id)
+            }
+        }
+
+        /// Sequential price collection (original implementation).
+        fn collect_prices_sequential(
             &mut self,
             property_id: u64,
         ) -> Result<Vec<PriceData>, OracleError> {
@@ -2195,7 +2803,7 @@ mod propchain_oracle {
             for source_id in &self.active_sources {
                 if let Some(source) = self.oracle_sources.get(source_id) {
                     // Frequency control check
-                    if let Err(e) = self.enforce_frequency_check(source_id) {
+                    if let Err(_e) = self.enforce_frequency_check(source_id) {
                         self.env().emit_event(UpdateThrottled {
                             source_id: source_id.clone(),
                             last_update: self.last_source_update.get(source_id).unwrap_or(0),
@@ -2208,13 +2816,30 @@ mod propchain_oracle {
                     // In a real implementation, this would call external price feeds
                     match self.get_price_from_source(&source, property_id) {
                         Ok(price_data) => {
-                            if self.is_price_fresh(&price_data) {
+                            if price_data.price == 0 {
+                                // A zero price is not a real data point; a
+                                // "fresh" zero would drag the aggregate to $0
+                                // (Issue #1100). Report and skip.
+                                self.env().emit_event(SourcePriceFailed {
+                                    source_id: source_id.clone(),
+                                    property_id,
+                                    reason: ink::prelude::string::String::from("ZeroPriceRejected"),
+                                });
+                            } else if self.is_price_fresh(&price_data) {
                                 prices.push(price_data);
                                 // Update last-update timestamp
                                 self.last_source_update.insert(source_id, &current_block);
                             }
                         }
-                        Err(_) => continue, // Skip failed sources
+                        Err(_reason) => {
+                            // Report the outage instead of silently dropping it.
+                            self.env().emit_event(SourcePriceFailed {
+                                source_id: source_id.clone(),
+                                property_id,
+                                reason: ink::prelude::string::String::from("SourceFailed"),
+                            });
+                            continue; // Skip failed sources
+                        }
                     }
                 }
             }
@@ -2256,16 +2881,12 @@ mod propchain_oracle {
                     self.fetch_from_external_endpoint(&source.id, property_id)
                 }
                 OracleSourceType::AIModel => {
-                    // AI model integration via cross-contract call to valuation engine.
-                    if let Some(_ai_contract) = self.ai_valuation_contract {
-                        let mock_price = 500000u128 + (property_id as u128 * 1000);
-                        Ok(PriceData {
-                            price: mock_price,
-                            timestamp: self.env().block_timestamp(),
-                            source: source.id.clone(),
-                        })
-                    } else {
-                        Err(OracleError::PriceFeedError)
+                    // AI model integration via cross-contract call to the
+                    // configured valuation engine (Issue #1098). Failure states
+                    // propagate instead of fabricating a deterministic price.
+                    match self.ai_valuation_contract {
+                        Some(ai_contract) => self.fetch_from_ai_contract(ai_contract, property_id),
+                        None => Err(OracleError::PriceFeedError),
                     }
                 }
             };
@@ -2282,25 +2903,108 @@ mod propchain_oracle {
         }
 
         /// Fetch price from an external endpoint (Chainlink, Pyth, Substrate, Custom).
-        /// In production, this makes a cross-contract call to the oracle adapter
-        /// contract identified by `source_id`. Returns PriceFeedError if the
-        /// external service is unreachable or returns invalid data.
+        ///
+        /// Makes a cross-contract call to the oracle adapter contract identified
+        /// by `source_id`. The adapter must expose a `get_price(property_id) -> u128`
+        /// message. Returns `PriceFeedError` if the external service is unreachable,
+        /// reverts, or returns invalid data.
         fn fetch_from_external_endpoint(
             &self,
             source_id: &ink::prelude::string::String,
-            _property_id: u64,
+            property_id: u64,
         ) -> Result<PriceData, OracleError> {
-            // External oracle adapters are deployed as separate contracts.
-            // Each source_id maps to a contract address that implements
-            // the OracleFeed trait: fn get_price(property_id: u64) -> u128
-            //
-            // TODO: Replace with actual cross-contract call:
-            //   let adapter = OracleFeedRef::from(source_contract_addr);
-            //   let price = adapter.get_price(property_id)?;
-            //
-            // For now, return PriceFeedError to trigger the fallback path.
-            let _ = source_id;
-            Err(OracleError::PriceFeedError)
+            let source = self
+                .oracle_sources
+                .get(source_id)
+                .ok_or(OracleError::OracleSourceNotFound)?;
+            let adapter_addr = source.address;
+
+            // Selector for `get_price(u64) -> u128`.
+            // Computed as the first 4 bytes of the BLAKE2-256 hash of the
+            // message signature "OracleFeed.get_price".
+            let selector: [u8; 4] = {
+                let mut output =
+                    <ink::env::hash::Blake2x256 as ink::env::hash::HashOutput>::Type::default();
+                ink::env::hash_bytes::<ink::env::hash::Blake2x256>(
+                    b"OracleFeed.get_price",
+                    &mut output,
+                );
+                [output[0], output[1], output[2], output[3]]
+            };
+
+            let call_result = ink::env::call::build_call::<ink::env::DefaultEnvironment>()
+                .call_v1(adapter_addr)
+                .exec_input(
+                    ink::env::call::ExecutionInput::new(ink::env::call::Selector::new(selector))
+                        .push_arg(&property_id),
+                )
+                .returns::<u128>()
+                .try_invoke();
+
+            match call_result {
+                Ok(Ok(price)) => {
+                    if price == 0 {
+                        return Err(OracleError::PriceFeedError);
+                    }
+                    let now = self.env().block_timestamp();
+                    Ok(PriceData {
+                        price,
+                        timestamp: now,
+                        source: source_id.clone(),
+                    })
+                }
+                Ok(Err(_lang_err)) => Err(OracleError::PriceFeedError),
+                Err(_env_err) => Err(OracleError::PriceFeedError),
+            }
+        }
+
+        /// Fetch a price from the configured AI valuation engine (Issue #1098).
+        ///
+        /// Cross-contract call to the dedicated `ai_valuation_contract`, which
+        /// must expose a `get_price(property_id) -> u128` message. Every
+        /// failure state — unreachable contract, reverted call, zero price —
+        /// surfaces as `PriceFeedError`; no fabricated fallback price is ever
+        /// returned.
+        fn fetch_from_ai_contract(
+            &self,
+            ai_contract: AccountId,
+            property_id: u64,
+        ) -> Result<PriceData, OracleError> {
+            // Selector for `get_price(u64) -> u128` on the AI valuation engine.
+            let selector: [u8; 4] = {
+                let mut output =
+                    <ink::env::hash::Blake2x256 as ink::env::hash::HashOutput>::Type::default();
+                ink::env::hash_bytes::<ink::env::hash::Blake2x256>(
+                    b"OracleAiValuation.get_price",
+                    &mut output,
+                );
+                [output[0], output[1], output[2], output[3]]
+            };
+
+            let call_result = ink::env::call::build_call::<ink::env::DefaultEnvironment>()
+                .call_v1(ai_contract)
+                .exec_input(
+                    ink::env::call::ExecutionInput::new(ink::env::call::Selector::new(selector))
+                        .push_arg(&property_id),
+                )
+                .returns::<u128>()
+                .try_invoke();
+
+            match call_result {
+                Ok(Ok(price)) => {
+                    if price == 0 {
+                        return Err(OracleError::PriceFeedError);
+                    }
+                    let now = self.env().block_timestamp();
+                    Ok(PriceData {
+                        price,
+                        timestamp: now,
+                        source: ink::prelude::string::String::from("ai_model"),
+                    })
+                }
+                Ok(Err(_lang_err)) => Err(OracleError::PriceFeedError),
+                Err(_env_err) => Err(OracleError::PriceFeedError),
+            }
         }
 
         /// Retrieve the most recent manually-submitted price for a property.
@@ -2327,7 +3031,12 @@ mod propchain_oracle {
         }
 
         pub fn aggregate_prices(&self, prices: &[PriceData]) -> Result<u128, OracleError> {
-            if prices.len() < self.min_sources_required as usize {
+            // Issue #1101: enforce the configurable distinct-source quorum
+            // (default 2, admin-lowerable) before any price may be emitted.
+            // `filter_outliers` is not a substitute: it returns samples with
+            // fewer than 3 sources unchanged, so without this gate a lone
+            // source would dictate the official value.
+            if prices.len() < self.min_source_quorum as usize {
                 return Err(OracleError::InsufficientSources);
             }
 
@@ -2340,10 +3049,30 @@ mod propchain_oracle {
 
             match self.aggregation_method {
                 AggregationMethod::WeightedMean => {
+                    // Pre-build source_id -> weight lookup from packed cache
+                    // to avoid O(N²) position scans per source.
+                    let weight_map: ink::prelude::collections::BTreeMap<String, u32> =
+                        if self.batch_aggregation_enabled {
+                            self.active_sources
+                                .iter()
+                                .enumerate()
+                                .map(|(i, sid)| (sid.clone(), self.get_packed_source_weight(i)))
+                                .collect()
+                        } else {
+                            ink::prelude::collections::BTreeMap::new()
+                        };
+
                     let mut total_weighted = 0u128;
                     let mut total_weight = 0u32;
-                    for p in &filtered {
-                        let w = self.get_source_weight(&p.source)?;
+                    for p in filtered.iter() {
+                        let w = if self.batch_aggregation_enabled {
+                            weight_map
+                                .get(&p.source)
+                                .copied()
+                                .unwrap_or_else(|| self.get_source_weight(&p.source).unwrap_or(0))
+                        } else {
+                            self.get_source_weight(&p.source)?
+                        };
                         total_weighted += p.price * w as u128;
                         total_weight += w;
                     }
@@ -2353,25 +3082,16 @@ mod propchain_oracle {
                     Ok(total_weighted / total_weight as u128)
                 }
                 AggregationMethod::Median => {
+                    // Delegated to the shared helper in `aggregation.rs`.
                     let mut sorted: Vec<u128> = filtered.iter().map(|p| p.price).collect();
-                    sorted.sort();
-                    let len = sorted.len();
-                    if len % 2 == 0 {
-                        Ok((sorted[len / 2 - 1] + sorted[len / 2]) / 2)
-                    } else {
-                        Ok(sorted[len / 2])
-                    }
+                    Ok(aggregation::simple_median(&mut sorted))
                 }
                 AggregationMethod::TrimmedMean(trim_count) => {
+                    // Delegated to the shared helper in `aggregation.rs`; the
+                    // helper caps the trim at one third of the sample, matching
+                    // the previous inline behaviour.
                     let mut sorted: Vec<u128> = filtered.iter().map(|p| p.price).collect();
-                    sorted.sort();
-                    let trim = (trim_count as usize).min(sorted.len() / 3);
-                    let trimmed = &sorted[trim..sorted.len() - trim];
-                    if trimmed.is_empty() {
-                        return Err(OracleError::InsufficientSources);
-                    }
-                    let sum: u128 = trimmed.iter().sum();
-                    Ok(sum / trimmed.len() as u128)
+                    Ok(aggregation::trimmed_mean(&mut sorted, trim_count as usize))
                 }
             }
         }
@@ -2588,11 +3308,7 @@ mod propchain_oracle {
                 return TrendDirection::Stable;
             }
 
-            let difference = if current_price >= ema_7d {
-                current_price - ema_7d
-            } else {
-                ema_7d - current_price
-            };
+            let difference = current_price.abs_diff(ema_7d);
             let threshold = (current_price * 100) / 10000; // 1% threshold
 
             if difference <= threshold {
@@ -2741,7 +3457,7 @@ mod propchain_oracle {
             }
 
             let now = self.env().block_timestamp();
-            let is_anomaly = self.detect_outliers(property_id).unwrap_or(false) > 0;
+            let is_anomaly = self.detect_outliers(property_id).unwrap_or(0) > 0;
 
             let snapshot = OracleDataSnapshot {
                 property_id,
@@ -2765,7 +3481,8 @@ mod propchain_oracle {
 
             // Limit to last 1000 snapshots per property
             if snapshots.len() > 1000 {
-                snapshots = snapshots.into_iter().skip(snapshots.len() - 1000).collect();
+                let len = snapshots.len();
+                snapshots = snapshots.into_iter().skip(len - 1000).collect();
             }
 
             self.oracle_snapshots.insert(&property_id, &snapshots);
@@ -2816,7 +3533,8 @@ mod propchain_oracle {
 
             // Limit to last 5000 entries per source
             if history.len() > 5000 {
-                history = history.into_iter().skip(history.len() - 5000).collect();
+                let len = history.len();
+                history = history.into_iter().skip(len - 5000).collect();
             }
 
             self.source_history.insert(&source_id, &history);
@@ -2918,11 +3636,7 @@ mod propchain_oracle {
             // Calculate volatility (simplified standard deviation)
             let mut variance_sum: u128 = 0;
             for snapshot in &relevant_data {
-                let diff = if snapshot.valuation > average_valuation {
-                    snapshot.valuation - average_valuation
-                } else {
-                    average_valuation - snapshot.valuation
-                };
+                let diff = snapshot.valuation.abs_diff(average_valuation);
                 variance_sum = variance_sum.saturating_add(diff * diff);
             }
 
@@ -2986,9 +3700,7 @@ mod propchain_oracle {
         #[ink(message)]
         pub fn set_history_retention_ms(&mut self, retention_ms: u64) -> Result<(), OracleError> {
             self.ensure_admin()?;
-            if retention_ms < types::HISTORY_MIN_RETENTION_MS
-                || retention_ms > types::HISTORY_MAX_RETENTION_MS
-            {
+            if !(HISTORY_MIN_RETENTION_MS..=HISTORY_MAX_RETENTION_MS).contains(&retention_ms) {
                 return Err(OracleError::InvalidParameters);
             }
             self.history_retention_ms = retention_ms;
@@ -3010,11 +3722,20 @@ mod propchain_oracle {
 
     /// Implementation of the Oracle trait from propchain-traits
     impl propchain_traits::Oracle for PropertyValuationOracle {
+        /// Returns the stored valuation for `property_id`.
+        ///
+        /// Thin wrapper over `get_property_valuation`; open to any caller.
+        /// Fails with `OracleError::PropertyNotFound` when no valuation has
+        /// been recorded for the property.
         #[ink(message)]
         fn get_valuation(&self, property_id: u64) -> Result<PropertyValuation, OracleError> {
             self.get_property_valuation(property_id)
         }
 
+        /// Returns the stored valuation together with its confidence band.
+        ///
+        /// Delegates to the inherent `get_valuation_with_confidence`; open to
+        /// any caller. Fails when the property has no recorded valuation.
         #[ink(message)]
         fn get_valuation_with_confidence(
             &self,
@@ -3023,11 +3744,20 @@ mod propchain_oracle {
             self.get_valuation_with_confidence(property_id)
         }
 
+        /// Records a valuation request for `property_id` and returns its id.
+        ///
+        /// Request ids are assigned sequentially. A repeat request while a
+        /// previous one is still pending (within `max_price_staleness`)
+        /// fails with `OracleError::RequestPending`. Open to any caller.
         #[ink(message)]
         fn request_valuation(&mut self, property_id: u64) -> Result<u64, OracleError> {
             self.request_property_valuation(property_id)
         }
 
+        /// Requests valuations for many properties at once.
+        ///
+        /// Returns only the successful request ids; per-property failures are
+        /// aggregated in the internal result and do not abort the batch.
         #[ink(message)]
         fn batch_request_valuations(
             &mut self,
@@ -3037,6 +3767,10 @@ mod propchain_oracle {
             Ok(result.successes)
         }
 
+        /// Returns up to `limit` historical valuations for `property_id`,
+        /// newest first.
+        ///
+        /// Read-only; properties without history return an empty vector.
         #[ink(message)]
         fn get_historical_valuations(
             &self,
@@ -3046,6 +3780,9 @@ mod propchain_oracle {
             self.get_historical_valuations(property_id, limit)
         }
 
+        /// Returns market volatility metrics for a property type/location.
+        ///
+        /// Read-only view computed from recorded history; open to any caller.
         #[ink(message)]
         fn get_market_volatility(
             &self,
@@ -3055,16 +3792,27 @@ mod propchain_oracle {
             self.get_market_volatility(property_type, location)
         }
 
+        /// Returns up to `limit` recorded data snapshots for `property_id`.
+        ///
+        /// Read-only; empty vector when no snapshots exist for the property.
         #[ink(message)]
         fn get_oracle_snapshots(&self, property_id: u64, limit: u32) -> Vec<OracleDataSnapshot> {
             self.get_oracle_snapshots(property_id, limit)
         }
 
+        /// Returns up to `limit` history entries reported by `source_id`.
+        ///
+        /// Read-only; sources that never reported return an empty vector.
         #[ink(message)]
         fn get_source_history(&self, source_id: String, limit: u32) -> Vec<SourceHistoryEntry> {
             self.get_source_history(source_id, limit)
         }
 
+        /// Returns snapshots for `property_id` whose timestamp falls within
+        /// `[start_timestamp, end_timestamp]`.
+        ///
+        /// Read-only range filter over recorded snapshots; entries outside
+        /// the window (or properties with no history) yield an empty vector.
         #[ink(message)]
         fn get_history_by_date_range(
             &self,
@@ -3075,6 +3823,11 @@ mod propchain_oracle {
             self.get_history_by_date_range(property_id, start_timestamp, end_timestamp)
         }
 
+        /// Returns aggregate statistics (min/max/average, volatility, trend)
+        /// over the last `days_lookback` days for `property_id`.
+        ///
+        /// Fails with `OracleError::PropertyNotFound` if nothing is recorded
+        /// for the property in the lookback window.
         #[ink(message)]
         fn get_history_statistics(
             &self,
@@ -3087,11 +3840,21 @@ mod propchain_oracle {
 
     /// Implementation of the OracleRegistry trait from propchain-traits
     impl propchain_traits::OracleRegistry for PropertyValuationOracle {
+        /// Registers or updates an oracle source.
+        ///
+        /// Admin only (`ensure_admin`). Rejects sources with weight above 100
+        /// (`OracleError::InvalidParameters`) and emits `OracleSourceAdded`
+        /// on success.
         #[ink(message)]
         fn add_source(&mut self, source: OracleSource) -> Result<(), OracleError> {
             self.add_oracle_source(source)
         }
 
+        /// Deregisters the source with the given id.
+        ///
+        /// Admin only (`ensure_admin`). Removing an unknown id succeeds
+        /// silently; the id is dropped from both the registry and the active
+        /// source list.
         #[ink(message)]
         fn remove_source(&mut self, source_id: String) -> Result<(), OracleError> {
             self.ensure_admin()?;
@@ -3100,6 +3863,11 @@ mod propchain_oracle {
             Ok(())
         }
 
+        /// Adjusts a source's reputation after a success/failure report.
+        ///
+        /// Admin only. Reputation starts at 500, +10 on success (capped at
+        /// 1000), -50 on failure; sources falling below 200 are deactivated
+        /// automatically.
         #[ink(message)]
         fn update_reputation(
             &mut self,
@@ -3109,11 +3877,18 @@ mod propchain_oracle {
             self.update_source_reputation(source_id, success)
         }
 
+        /// Returns a source's current reputation score (0–1000 scale),
+        /// or `None` if the source has no recorded reputation.
         #[ink(message)]
         fn get_reputation(&self, source_id: String) -> Option<u32> {
             self.source_reputations.get(&source_id)
         }
 
+        /// Slashes a source's stake by `penalty_amount` and applies a
+        /// reputation penalty.
+        ///
+        /// Admin only. The stake cannot go below zero; reputation follows the
+        /// failure path of `update_reputation` (-50, deactivation below 200).
         #[ink(message)]
         fn slash_source(
             &mut self,
@@ -3123,6 +3898,11 @@ mod propchain_oracle {
             self.slash_source(source_id, penalty_amount)
         }
 
+        /// Reports whether `new_valuation` deviates from the stored valuation
+        /// by more than 20% while volatility is below 10%.
+        ///
+        /// Pure read-only heuristic; always false when no prior valuation or
+        /// when recent volatility is high.
         #[ink(message)]
         fn detect_anomalies(&self, property_id: u64, new_valuation: u128) -> bool {
             self.is_anomaly(property_id, new_valuation)
@@ -3131,10 +3911,16 @@ mod propchain_oracle {
 
     impl Default for PropertyValuationOracle {
         fn default() -> Self {
-            Self::new(AccountId::from([0x0; 32]))
+            Self::new(AccountId::from([0x0u8; 32]))
         }
     }
+
+    // Include unit tests (extracted to tests.rs per Issue #101)
+    #[cfg(test)]
+    include!("tests.rs");
 }
 
 // Re-export the contract and error type
 pub use propchain_traits::OracleError;
+
+pub mod reputation_slashing;

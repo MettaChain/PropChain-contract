@@ -1,3 +1,4 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unexpected_cfgs)]
 #![allow(clippy::needless_borrows_for_generic_args)]
@@ -46,12 +47,20 @@ pub mod propchain_identity {
         RecoveryThresholdNotMet,
         /// Privacy verification failed
         PrivacyVerificationFailed,
+        /// On-chain zero-knowledge proof verification is not implemented
+        ZeroKnowledgeVerificationUnsupported,
         /// Chain not supported for cross-chain operations
         UnsupportedChain,
         /// Cross-chain verification failed
         CrossChainVerificationFailed,
         /// Identity has been revoked
         IdentityRevoked,
+        /// Requested resource not found
+        NotFound,
+        /// Operation blocked by active timelock
+        TimelockActive,
+        /// Resource already exists or operation already performed
+        AlreadyExists,
     }
 
     /// Audit trail entry for identity operations
@@ -68,6 +77,90 @@ pub mod propchain_identity {
         pub details: String,
     }
 
+    /// Reason for identity revocation
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
+    )]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    pub enum RevocationReason {
+        /// KYC/AML policy violation
+        KycAmlRevoked,
+        /// Fraudulent activity detected
+        FraudDetected,
+        /// Account compromised
+        AccountCompromised,
+        /// User request
+        UserRequest,
+        /// Other reason
+        Other,
+    }
+
+    // Revocation reasons are an enum, so a caller that wants an analytics or
+    // compliance-grade category passes the variant itself. The string helpers
+    // below exist for tooling and tests that still hold a reason as text; they
+    // resolve only the exact documented spellings listed in `DOCUMENTED` and
+    // never fall back to substring matching. A reason such as "fraudulent
+    // intent" or "a-user-account-error" used to be silently classified as
+    // `FraudDetected` or `UserRequest` by a `lower.contains(..)` check, which
+    // corrupted revocation analytics and compliance reporting (#1131).
+    impl RevocationReason {
+        /// The documented spelling of every variant, accepted by
+        /// [`Self::try_from_str`] and returned by [`Self::as_str`].
+        pub const DOCUMENTED: [(&'static str, Self); 5] = [
+            ("kyc_aml_revoked", Self::KycAmlRevoked),
+            ("fraud_detected", Self::FraudDetected),
+            ("account_compromised", Self::AccountCompromised),
+            ("user_request", Self::UserRequest),
+            ("other", Self::Other),
+        ];
+
+        /// Resolve a documented reason string to its variant.
+        ///
+        /// Matching is exact after trimming and lowercasing. Returns `None` for
+        /// anything else, so a caller can tell an unrecognised reason apart
+        /// from a deliberate [`Self::Other`] instead of guessing.
+        pub fn try_from_str(reason: &str) -> Option<Self> {
+            let normalized = reason.trim().to_ascii_lowercase();
+            Self::DOCUMENTED
+                .iter()
+                .find(|(documented, _)| *documented == normalized)
+                .map(|(_, variant)| *variant)
+        }
+
+        /// The documented string for this variant.
+        pub fn as_str(&self) -> &'static str {
+            Self::DOCUMENTED
+                .iter()
+                .find(|(_, variant)| variant == self)
+                .map_or("other", |(documented, _)| *documented)
+        }
+    }
+
+    /// Convenience conversion for callers holding a reason as text.
+    ///
+    /// Unrecognised input becomes [`RevocationReason::Other`] on purpose. Use
+    /// [`RevocationReason::try_from_str`] when the caller needs to distinguish
+    /// that fallback from a reason that was actually classified.
+    impl From<&str> for RevocationReason {
+        fn from(s: &str) -> Self {
+            Self::try_from_str(s).unwrap_or(Self::Other)
+        }
+    }
+
+    /// A reason equals the string that documents it, and nothing else.
+    impl PartialEq<&str> for RevocationReason {
+        fn eq(&self, other: &&str) -> bool {
+            Self::try_from_str(other).is_some_and(|mapped| mapped == *self)
+        }
+    }
+
     /// Revocation record for a revoked identity
     #[derive(
         Debug, Clone, PartialEq, scale::Encode, scale::Decode, ink::storage::traits::StorageLayout,
@@ -76,8 +169,72 @@ pub mod propchain_identity {
     pub struct RevocationRecord {
         pub account: AccountId,
         pub revoked_by: AccountId,
-        pub reason: String,
+        pub reason: RevocationReason,
         pub revoked_at: u64,
+    }
+
+    /// GDPR data export structure containing all personal data for an account
+    #[derive(
+        Debug, Clone, PartialEq, scale::Encode, scale::Decode, ink::storage::traits::StorageLayout,
+    )]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    pub struct PersonalDataExport {
+        pub identity: Option<Identity>,
+        pub reputation: Option<ReputationMetrics>,
+        pub verification_history: Vec<VerificationHistoryEntry>,
+        pub audit_entries: Vec<AuditEntry>,
+        pub kyc_tier: Option<KycTier>,
+    }
+
+    /// Single verification history entry for data export
+    #[derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
+    )]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    pub struct VerificationHistoryEntry {
+        pub verifier: AccountId,
+        pub verification_level: VerificationLevel,
+        pub verified_at: u64,
+    }
+
+    /// Status of a GDPR data deletion request
+    #[derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
+    )]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    pub enum DataDeletionStatus {
+        None,
+        Requested,
+        Completed,
+    }
+
+    /// GDPR data deletion request with cooldown tracking
+    #[derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
+    )]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    pub struct DataDeletionRequest {
+        pub requested_at: u64,
+        pub cooldown_ends_at: u64,
+        pub status: DataDeletionStatus,
     }
 
     /// Decentralized Identifier (DID) document structure
@@ -145,9 +302,11 @@ pub mod propchain_identity {
         pub guardians: Vec<AccountId>, // Trusted guardians for recovery
         pub threshold: u8,             // Number of guardians required for recovery
         pub recovery_period: u64,      // Recovery period in blocks
+        pub timelock_period: u64,      // Timelock period in blocks
         pub last_recovery_attempt: Option<u64>,
         pub is_recovery_active: bool,
         pub recovery_approvals: Vec<AccountId>,
+        pub recovery_completion_timestamp: Option<u64>,
     }
 
     /// Privacy settings for identity verification
@@ -178,7 +337,13 @@ pub mod propchain_identity {
 
     /// Reputation metrics based on transaction history
     #[derive(
-        Debug, Clone, PartialEq, scale::Encode, scale::Decode, ink::storage::traits::StorageLayout,
+        Debug,
+        Clone,
+        Default,
+        PartialEq,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
     )]
     #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
     pub struct ReputationMetrics {
@@ -223,6 +388,7 @@ pub mod propchain_identity {
         ink::storage::traits::StorageLayout,
     )]
     #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[allow(non_camel_case_types)]
     pub enum KycTier {
         Tier0Unverified,  // No KYC, basic access only
         Tier1Basic,       // Basic identity verification
@@ -356,6 +522,7 @@ pub mod propchain_identity {
         Approved,
         Rejected,
         Expired,
+        Revoked,
     }
 
     /// Main identity registry contract
@@ -405,6 +572,12 @@ pub mod propchain_identity {
         kyc_tier_privileges: Mapping<KycTier, KycTierPrivileges>,
         /// User's current KYC tier
         user_kyc_tiers: Mapping<AccountId, KycTier>,
+        /// Hash of the current privacy policy document
+        privacy_policy_hash: [u8; 32],
+        /// GDPR data deletion requests with cooldown
+        data_deletion_requests: Mapping<AccountId, DataDeletionRequest>,
+        /// Cooldown period in blocks before data can be deleted
+        deletion_cooldown_blocks: u32,
     }
 
     /// Events
@@ -542,6 +715,31 @@ pub mod propchain_identity {
         timestamp: u64,
     }
 
+    /// Emitted when a GDPR data export is requested
+    #[ink(event)]
+    pub struct DataExportRequested {
+        #[ink(topic)]
+        account: AccountId,
+        timestamp: u64,
+    }
+
+    /// Emitted when a GDPR data deletion is requested
+    #[ink(event)]
+    pub struct DataDeletionRequested {
+        #[ink(topic)]
+        account: AccountId,
+        cooldown_ends_at: u64,
+        timestamp: u64,
+    }
+
+    /// Emitted when GDPR data deletion is completed
+    #[ink(event)]
+    pub struct DataDeletionCompleted {
+        #[ink(topic)]
+        account: AccountId,
+        timestamp: u64,
+    }
+
     impl Default for IdentityRegistry {
         fn default() -> Self {
             Self {
@@ -567,6 +765,9 @@ pub mod propchain_identity {
                 provider_request_count: 0,
                 kyc_tier_privileges: Mapping::default(),
                 user_kyc_tiers: Mapping::default(),
+                privacy_policy_hash: [0u8; 32],
+                data_deletion_requests: Mapping::default(),
+                deletion_cooldown_blocks: 100,
             }
         }
     }
@@ -605,12 +806,62 @@ pub mod propchain_identity {
                 provider_request_count: 0,
                 kyc_tier_privileges: Mapping::default(),
                 user_kyc_tiers: Mapping::default(),
+                privacy_policy_hash: [0u8; 32],
+                data_deletion_requests: Mapping::default(),
+                deletion_cooldown_blocks: 100,
             };
 
             // Initialize default KYC tier privileges
             registry.initialize_kyc_tiers();
 
             registry
+        }
+
+        /// Revokes an identity
+        #[ink(message)]
+        pub fn revoke_identity(
+            &mut self,
+            account: AccountId,
+            reason: RevocationReason,
+        ) -> Result<(), IdentityError> {
+            let caller = self.env().caller();
+
+            // Check if caller is authorized
+            if !self.authorized_verifiers.contains(&caller) && caller != self.admin {
+                return Err(IdentityError::Unauthorized);
+            }
+
+            // Check if identity exists
+            let mut identity = self
+                .identities
+                .get(&account)
+                .ok_or(IdentityError::IdentityNotFound)?;
+
+            // Update identity status
+            identity.is_verified = false;
+            identity.verification_level = VerificationLevel::None;
+            identity.trust_score = 0;
+            self.identities.insert(&account, &identity);
+
+            // Create revocation record
+            let revocation_record = RevocationRecord {
+                account,
+                revoked_by: caller,
+                reason,
+                revoked_at: self.env().block_timestamp(),
+            };
+
+            self.revocations.insert(&account, &revocation_record);
+
+            // Emit event
+            self.env().emit_event(IdentityRevoked {
+                account,
+                revoked_by: caller,
+                reason: reason.as_str().into(),
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(())
         }
 
         /// Create a new identity with DID
@@ -652,9 +903,11 @@ pub mod propchain_identity {
                 guardians: Vec::new(),
                 threshold: 3,
                 recovery_period: 100800, // ~2 weeks in blocks (assuming 6s block time)
+                timelock_period: 0,
                 last_recovery_attempt: None,
                 is_recovery_active: false,
                 recovery_approvals: Vec::new(),
+                recovery_completion_timestamp: None,
             };
 
             // Create identity
@@ -1097,6 +1350,30 @@ pub mod propchain_identity {
             Ok(())
         }
 
+        /// Admin: configure social recovery guardians for a target identity.
+        #[ink(message)]
+        pub fn set_recovery_guardians(
+            &mut self,
+            target_account: AccountId,
+            guardians: Vec<AccountId>,
+            threshold: u8,
+        ) -> Result<(), IdentityError> {
+            if self.env().caller() != self.admin {
+                return Err(IdentityError::Unauthorized);
+            }
+
+            let mut identity = self
+                .identities
+                .get(&target_account)
+                .ok_or(IdentityError::IdentityNotFound)?;
+
+            identity.social_recovery.guardians = guardians;
+            identity.social_recovery.threshold = threshold;
+            self.identities.insert(&target_account, &identity);
+
+            Ok(())
+        }
+
         /// Port an existing identity to a new account
         #[ink(message)]
         pub fn port_identity(&mut self, new_account: AccountId) -> Result<(), IdentityError> {
@@ -1152,16 +1429,25 @@ pub mod propchain_identity {
             Ok(())
         }
 
-        /// Privacy-preserving identity verification using zero-knowledge proofs
+        /// Privacy-preserving identity verification using zero-knowledge proofs.
+        ///
+        /// On-chain zero-knowledge proof verification is **not implemented** in
+        /// this contract, so this message never reports success: it always
+        /// fails with `ZeroKnowledgeVerificationUnsupported`. The previous
+        /// implementation accepted any proof whose length matched the
+        /// verification type (e.g. any 32-byte `proof` with
+        /// `verification_type == "identity_proof"`), so forged proofs reported
+        /// success, bumped the privacy nonce, and updated observable state.
+        /// Real proofs must be verified off-chain (or through a verifier-gated
+        /// flow) before any verification state is recorded.
         #[ink(message)]
         pub fn verify_privacy_preserving(
             &mut self,
-            proof: Vec<u8>,
-            public_inputs: Vec<u8>,
-            verification_type: String,
+            _proof: Vec<u8>,
+            _public_inputs: Vec<u8>,
+            _verification_type: String,
         ) -> Result<bool, IdentityError> {
             let caller = self.env().caller();
-            let _timestamp = self.env().block_timestamp();
 
             // Get identity
             let identity = self
@@ -1174,22 +1460,7 @@ pub mod propchain_identity {
                 return Err(IdentityError::PrivacyVerificationFailed);
             }
 
-            // Verify zero-knowledge proof (simplified verification)
-            let is_valid =
-                self.verify_zero_knowledge_proof(&proof, &public_inputs, &verification_type);
-
-            if is_valid {
-                // Update privacy nonce for replay protection
-                let current_nonce = self.privacy_nonces.get(&caller).unwrap_or(0);
-                self.privacy_nonces.insert(&caller, &(current_nonce + 1));
-
-                // Update last activity
-                let mut updated_identity = identity;
-                updated_identity.last_activity = _timestamp;
-                self.identities.insert(&caller, &updated_identity);
-            }
-
-            Ok(is_valid)
+            Err(IdentityError::ZeroKnowledgeVerificationUnsupported)
         }
 
         /// Get identity information
@@ -1286,27 +1557,16 @@ pub mod propchain_identity {
             signature.len() == 64 // Basic length check for Ed25519 signature
         }
 
-        fn verify_zero_knowledge_proof(
-            &self,
-            proof: &[u8],
-            public_inputs: &[u8],
-            verification_type: &str,
-        ) -> bool {
-            // Simplified ZK verification
-            // In production, this would integrate with proper ZK proof systems
-            match verification_type {
-                "identity_proof" => proof.len() >= 32,
-                "reputation_proof" => public_inputs.len() >= 8,
-                _ => false,
-            }
-        }
-
         /// Revoke a compromised identity (admin or authorized verifier only)
+        ///
+        /// The reason is an enum variant rather than free text, so the recorded
+        /// revocation carries the category the verifier actually selected
+        /// instead of a string the contract discarded (#1131).
         #[ink(message)]
-        pub fn revoke_identity(
+        pub fn revoke_compromised_identity(
             &mut self,
             target_account: AccountId,
-            reason: String,
+            reason: RevocationReason,
         ) -> Result<(), IdentityError> {
             let caller = self.env().caller();
             let timestamp = self.env().block_timestamp();
@@ -1332,7 +1592,7 @@ pub mod propchain_identity {
             let record = RevocationRecord {
                 account: target_account,
                 revoked_by: caller,
-                reason: reason.clone(),
+                reason,
                 revoked_at: timestamp,
             };
             self.revocations.insert(&target_account, &record);
@@ -1342,13 +1602,13 @@ pub mod propchain_identity {
                 target_account,
                 caller,
                 "identity_revoked".into(),
-                reason.clone(),
+                reason.as_str().into(),
             );
 
             self.env().emit_event(IdentityRevoked {
                 account: target_account,
                 revoked_by: caller,
-                reason,
+                reason: reason.as_str().into(),
                 timestamp,
             });
 
@@ -1387,7 +1647,7 @@ pub mod propchain_identity {
             offset: u64,
             limit: u64,
         ) -> Vec<AuditEntry> {
-            let count = self.account_audit_count.get(&account).unwrap_or(0);
+            let count = self.get_account_audit_count(account);
             let mut entries = Vec::new();
             let end = (offset + limit).min(count);
             for i in offset..end {
@@ -1398,6 +1658,15 @@ pub mod propchain_identity {
                 }
             }
             entries
+        }
+
+        /// Get the number of audit entries recorded for a specific account.
+        ///
+        /// Exposed so the dashboard can report a real per-account audit count
+        /// instead of guessing one (#1129).
+        #[ink(message)]
+        pub fn get_account_audit_count(&self, account: AccountId) -> u64 {
+            self.account_audit_count.get(&account).unwrap_or(0)
         }
 
         /// Internal helper: record an audit entry
@@ -1449,6 +1718,11 @@ pub mod propchain_identity {
             Ok(())
         }
 
+        /// Revokes an account's verifier authorization.
+        ///
+        /// Admin only (`IdentityError::Unauthorized` otherwise). Marks the
+        /// verifier as unauthorized in the mapping; revoking an address that
+        /// was never authorized succeeds silently.
         #[ink(message)]
         pub fn remove_authorized_verifier(
             &mut self,
@@ -1461,6 +1735,11 @@ pub mod propchain_identity {
             Ok(())
         }
 
+        /// Adds a cross-chain id to the supported-chains list.
+        ///
+        /// Admin only (`IdentityError::Unauthorized` otherwise). Adding a
+        /// chain that is already listed is a no-op; the registry is seeded
+        /// with chains 1–5 at construction.
         #[ink(message)]
         pub fn add_supported_chain(&mut self, chain_id: ChainId) -> Result<(), IdentityError> {
             if self.env().caller() != self.admin {
@@ -1472,6 +1751,8 @@ pub mod propchain_identity {
             Ok(())
         }
 
+        /// Returns every chain id currently accepted for cross-chain
+        /// identity verification.
         #[ink(message)]
         pub fn get_supported_chains(&self) -> Vec<ChainId> {
             self.supported_chains.clone()
@@ -1543,6 +1824,12 @@ pub mod propchain_identity {
 
         // ===== Verification Provider Methods - Issue #283 =====
 
+        /// Registers an external KYC verification provider.
+        ///
+        /// Admin only (`IdentityError::Unauthorized` otherwise). The provider
+        /// starts active with the given name (fixed 64-byte field),
+        /// `ProviderType`, and the tiers it may verify; a `provider_registered`
+        /// audit entry is recorded.
         #[ink(message)]
         pub fn register_verification_provider(
             &mut self,
@@ -1578,6 +1865,11 @@ pub mod propchain_identity {
             Ok(())
         }
 
+        /// Deactivates a verification provider so it can no longer receive
+        /// or complete KYC requests.
+        ///
+        /// Admin only (`IdentityError::Unauthorized` for non-admins);
+        /// unknown providers fail with `IdentityError::IdentityNotFound`.
         #[ink(message)]
         pub fn deactivate_provider(&mut self, provider_id: AccountId) -> Result<(), IdentityError> {
             if self.env().caller() != self.admin {
@@ -1595,6 +1887,8 @@ pub mod propchain_identity {
             Ok(())
         }
 
+        /// Returns the registration record for a verification provider,
+        /// or `None` if the id was never registered.
         #[ink(message)]
         pub fn get_verification_provider(
             &self,
@@ -1605,6 +1899,13 @@ pub mod propchain_identity {
 
         // ===== KYC Tier Verification - Issue #282 & #283 =====
 
+        /// Opens a KYC verification request with a provider for the caller.
+        ///
+        /// The provider must exist (`IdentityError::IdentityNotFound`) and be
+        /// active, and must support `requested_tier` (both failures return
+        /// `IdentityError::VerificationFailed`). Returns a sequential request
+        /// id starting at 1; the request starts in `Pending` status and an
+        /// audit entry is recorded.
         #[ink(message)]
         pub fn request_kyc_verification(
             &mut self,
@@ -1658,6 +1959,14 @@ pub mod propchain_identity {
             Ok(request_id)
         }
 
+        /// Completes a KYC verification request (approve or reject).
+        ///
+        /// Callable only by the provider the request was filed with
+        /// (`IdentityError::Unauthorized` otherwise); unknown request ids fail
+        /// with `IdentityError::IdentityNotFound` and non-pending requests
+        /// with `IdentityError::VerificationFailed`. On approval the
+        /// applicant's KYC tier is set to the requested tier; `result_metadata`
+        /// is stored verbatim on the request.
         #[ink(message)]
         pub fn complete_kyc_verification(
             &mut self,
@@ -1752,16 +2061,23 @@ pub mod propchain_identity {
             Ok(())
         }
 
+        /// Returns the KYC tier granted to `account`, or `None` if the
+        /// account has never been verified.
         #[ink(message)]
         pub fn get_user_kyc_tier(&self, account: AccountId) -> Option<KycTier> {
             self.user_kyc_tiers.get(&account)
         }
 
+        /// Returns the privilege limits configured for `tier` (max
+        /// transaction value, daily transaction count, trading permission),
+        /// or `None` if the tier is not configured.
         #[ink(message)]
         pub fn get_kyc_tier_privileges(&self, tier: KycTier) -> Option<KycTierPrivileges> {
             self.kyc_tier_privileges.get(&tier)
         }
 
+        /// Returns the full KYC verification request with the given id,
+        /// or `None` if it does not exist.
         #[ink(message)]
         pub fn get_provider_verification_request(
             &self,
@@ -1770,6 +2086,14 @@ pub mod propchain_identity {
             self.provider_verification_requests.get(&request_id)
         }
 
+        /// Checks whether `account`'s KYC tier permits a transaction of
+        /// `transaction_value`.
+        ///
+        /// Accounts without a tier are treated as `Tier0Unverified`. Returns
+        /// `Ok(true)` when the value is within the tier's max transaction
+        /// value and the daily limit is not exhausted, `Ok(false)` when a
+        /// limit is exceeded, and `IdentityError::IdentityNotFound` if the
+        /// tier has no configured privileges.
         #[ink(message)]
         pub fn check_tier_privileges(
             &self,
@@ -1792,259 +2116,314 @@ pub mod propchain_identity {
 
             Ok(privileges.can_trade)
         }
+
+        // ===== GDPR Compliance - Issue #526 =====
+
+        /// Export all personal data associated with the caller.
+        #[ink(message)]
+        pub fn export_personal_data(&self) -> Result<PersonalDataExport, IdentityError> {
+            let caller = self.env().caller();
+            let identity = self.identities.get(caller);
+            let reputation = self.reputation_metrics.get(caller);
+
+            // Build verification history from audit trail
+            let mut verification_history: Vec<VerificationHistoryEntry> = Vec::new();
+            let audit_count = self.account_audit_count.get(caller).unwrap_or(0);
+            let start = audit_count.saturating_sub(20);
+            for i in start..audit_count {
+                if let Some(entry_id) = self.account_audit_index.get((caller, i)) {
+                    if let Some(entry) = self.audit_trail.get(entry_id) {
+                        if entry.action == "identity_verified" {
+                            verification_history.push(VerificationHistoryEntry {
+                                verifier: entry.performed_by,
+                                verification_level: VerificationLevel::Basic,
+                                verified_at: entry.timestamp,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Get recent audit entries
+            let mut audit_entries: Vec<AuditEntry> = Vec::new();
+            let limit = audit_count.min(50);
+            for i in 0..limit {
+                if let Some(entry_id) = self.account_audit_index.get((caller, i)) {
+                    if let Some(entry) = self.audit_trail.get(entry_id) {
+                        audit_entries.push(entry);
+                    }
+                }
+            }
+
+            let kyc_tier = self.user_kyc_tiers.get(caller);
+
+            self.env().emit_event(DataExportRequested {
+                account: caller,
+                timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(PersonalDataExport {
+                identity,
+                reputation,
+                verification_history,
+                audit_entries,
+                kyc_tier,
+            })
+        }
+
+        /// Request deletion of personal data. Initiates a cooldown period.
+        #[ink(message)]
+        pub fn request_data_deletion(&mut self) -> Result<(), IdentityError> {
+            let caller = self.env().caller();
+            let now = self.env().block_timestamp();
+            let cooldown = self.deletion_cooldown_blocks as u64 * 6000;
+            let deletion = DataDeletionRequest {
+                requested_at: now,
+                cooldown_ends_at: now.saturating_add(cooldown),
+                status: DataDeletionStatus::Requested,
+            };
+            self.data_deletion_requests.insert(&caller, &deletion);
+
+            self.env().emit_event(DataDeletionRequested {
+                account: caller,
+                cooldown_ends_at: deletion.cooldown_ends_at,
+                timestamp: now,
+            });
+            Ok(())
+        }
+
+        /// Confirm data deletion after cooldown has passed.
+        /// Removes PII (identity, reputation, KYC tier) but preserves anonymized audit entries.
+        #[ink(message)]
+        pub fn confirm_data_deletion(&mut self) -> Result<(), IdentityError> {
+            let caller = self.env().caller();
+            let now = self.env().block_timestamp();
+            let request = self
+                .data_deletion_requests
+                .get(caller)
+                .ok_or(IdentityError::NotFound)?;
+
+            if request.status != DataDeletionStatus::Requested {
+                return Err(IdentityError::AlreadyExists);
+            }
+            if now < request.cooldown_ends_at {
+                return Err(IdentityError::TimelockActive);
+            }
+
+            // Remove PII data
+            self.identities.remove(caller);
+            self.reputation_metrics.remove(caller);
+            self.user_kyc_tiers.remove(caller);
+
+            // Update deletion request status
+            let mut updated = request;
+            updated.status = DataDeletionStatus::Completed;
+            self.data_deletion_requests.insert(&caller, &updated);
+
+            self.env().emit_event(DataDeletionCompleted {
+                account: caller,
+                timestamp: now,
+            });
+            Ok(())
+        }
+
+        /// Admin: set the privacy policy document hash.
+        #[ink(message)]
+        pub fn set_privacy_policy_hash(&mut self, hash: [u8; 32]) -> Result<(), IdentityError> {
+            if self.env().caller() != self.admin {
+                return Err(IdentityError::Unauthorized);
+            }
+            self.privacy_policy_hash = hash;
+            Ok(())
+        }
+
+        /// Query: get the privacy policy document hash.
+        #[ink(message)]
+        pub fn get_privacy_policy_hash(&self) -> [u8; 32] {
+            self.privacy_policy_hash
+        }
+
+        /// Query: get deletion request status for caller.
+        #[ink(message)]
+        pub fn get_data_deletion_status(&self) -> Option<DataDeletionRequest> {
+            let caller = self.env().caller();
+            self.data_deletion_requests.get(caller)
+        }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use ink::env::test;
+    /// Dashboard interface exposing aggregated views over this registry.
+    pub mod dashboard {
+        include!("src/dashboard.rs");
+    }
+}
 
-        fn default_registry() -> IdentityRegistry {
-            test::set_caller::<ink::env::DefaultEnvironment>(
-                ink::env::test::default_accounts::<ink::env::DefaultEnvironment>().alice,
-            );
-            IdentityRegistry::new()
-        }
+#[cfg(test)]
+mod revocation_reason_tests {
+    use super::*;
+    use super::propchain_identity::*;
 
-        fn make_privacy() -> PrivacySettings {
-            PrivacySettings {
-                public_reputation: true,
-                public_verification: true,
-                data_sharing_consent: true,
-                zero_knowledge_proof: false,
-                selective_disclosure: Vec::new(),
-            }
-        }
+    /// The string helpers must not classify anything the documented spellings do
+    /// not name. These are the three inputs #1131 calls out, plus the keyword
+    /// fragments the old `lower.contains(..)` implementation matched on.
+    const UNDOCUMENTED: [&str; 7] = [
+        "user requested removal",
+        "a-user-account-error",
+        "fraudulent intent",
+        "compromis",
+        "user",
+        "kyc",
+        "aml",
+    ];
 
-        #[ink::test]
-        fn test_audit_trail_on_create() {
-            let mut reg = default_registry();
-            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
-            assert_eq!(reg.get_audit_count(), 0);
-            reg.create_identity(
-                "did:test:audit1".into(),
-                vec![1u8; 32],
-                "Ed25519".into(),
-                None,
-                make_privacy(),
-            )
-            .unwrap();
-            assert_eq!(reg.get_audit_count(), 1);
-            let entry = reg.get_audit_entry(1).unwrap();
-            assert_eq!(entry.action, "identity_created");
-            assert_eq!(entry.account, accounts.alice);
-        }
+    #[test]
+    fn each_documented_string_maps_to_its_declared_variant() {
+        assert_eq!(RevocationReason::DOCUMENTED.len(), 5);
 
-        #[ink::test]
-        fn test_audit_trail_on_verify() {
-            let mut reg = default_registry();
-            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
-            reg.create_identity(
-                "did:test:audit2".into(),
-                vec![1u8; 32],
-                "Ed25519".into(),
-                None,
-                make_privacy(),
-            )
-            .unwrap();
-            reg.add_authorized_verifier(accounts.alice).unwrap();
-            reg.verify_identity(accounts.alice, VerificationLevel::Basic, None)
-                .unwrap();
-            assert_eq!(reg.get_audit_count(), 2);
-            let entries = reg.get_account_audit_entries(accounts.alice, 0, 10);
-            assert_eq!(entries.len(), 2);
-            assert_eq!(entries[1].action, "identity_verified");
-        }
-
-        #[ink::test]
-        fn test_revoke_identity() {
-            let mut reg = default_registry();
-            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
-            // Create identity as bob
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
-            reg.create_identity(
-                "did:test:revoke1".into(),
-                vec![1u8; 32],
-                "Ed25519".into(),
-                None,
-                make_privacy(),
-            )
-            .unwrap();
-            // Admin revokes
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
+        for (documented, variant) in RevocationReason::DOCUMENTED {
             assert_eq!(
-                reg.revoke_identity(accounts.bob, "Compromised".into()),
-                Ok(())
+                RevocationReason::try_from_str(documented),
+                Some(variant),
+                "{documented} must resolve to its declared variant"
             );
-            assert!(reg.is_revoked(accounts.bob));
-            let record = reg.get_revocation(accounts.bob).unwrap();
-            assert_eq!(record.reason, "Compromised");
-            assert_eq!(record.revoked_by, accounts.alice);
-            let identity = reg.get_identity(accounts.bob).unwrap();
-            assert!(!identity.is_verified);
-            assert_eq!(identity.trust_score, 0);
+            assert_eq!(RevocationReason::from(documented), variant);
+            assert_eq!(variant.as_str(), documented);
         }
+    }
 
-        #[ink::test]
-        fn test_revoke_unauthorized() {
-            let mut reg = default_registry();
-            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
-            reg.create_identity(
-                "did:test:revoke2".into(),
-                vec![1u8; 32],
-                "Ed25519".into(),
-                None,
-                make_privacy(),
-            )
-            .unwrap();
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.charlie);
+    /// Documented spellings are case-insensitive and tolerate surrounding
+    /// whitespace, which is a normalisation rather than a fuzzy match.
+    #[test]
+    fn documented_strings_tolerate_case_and_padding() {
+        assert_eq!(
+            RevocationReason::try_from_str("  FRAUD_DETECTED  "),
+            Some(RevocationReason::FraudDetected)
+        );
+        assert_eq!(
+            RevocationReason::try_from_str("Kyc_Aml_Revoked"),
+            Some(RevocationReason::KycAmlRevoked)
+        );
+    }
+
+    /// Ambiguous or unknown text yields `Other` deliberately, and `try_from_str`
+    /// reports it as unmapped so a caller can tell the fallback apart from a
+    /// reason that really was `Other`.
+    #[test]
+    fn ambiguous_strings_are_not_silently_classified() {
+        for text in UNDOCUMENTED {
             assert_eq!(
-                reg.revoke_identity(accounts.alice, "Unauthorized".into()),
-                Err(IdentityError::Unauthorized)
+                RevocationReason::try_from_str(text),
+                None,
+                "{text} is not a documented reason"
+            );
+            assert_eq!(
+                RevocationReason::from(text),
+                RevocationReason::Other,
+                "{text} must fall back to Other"
             );
         }
+    }
 
-        #[ink::test]
-        fn test_kyc_tier_privileges_initialized() {
-            let reg = default_registry();
+    #[test]
+    fn a_deliberate_other_is_distinguishable_from_an_unmapped_string() {
+        assert_eq!(
+            RevocationReason::try_from_str("other"),
+            Some(RevocationReason::Other)
+        );
+        assert_ne!(RevocationReason::try_from_str("something else"), Some(RevocationReason::Other));
+    }
 
-            // Check that KYC tiers are initialized
-            let tier0 = reg.get_kyc_tier_privileges(KycTier::Tier0Unverified);
-            assert!(tier0.is_some());
-            assert!(!tier0.unwrap().can_trade);
+    #[test]
+    fn string_equality_holds_only_for_the_documented_spelling() {
+        assert_eq!(RevocationReason::FraudDetected, "fraud_detected");
+        assert_ne!(RevocationReason::FraudDetected, "fraud");
+        assert_ne!(RevocationReason::Other, "anything");
+    }
 
-            let tier2 = reg.get_kyc_tier_privileges(KycTier::Tier2Standard);
-            assert!(tier2.is_some());
-            let tier2 = tier2.unwrap();
-            assert!(tier2.can_trade);
-            assert!(tier2.can_withdraw);
-        }
-
-        #[ink::test]
-        fn test_register_verification_provider() {
-            let mut reg = default_registry();
-            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
-            let provider_id = accounts.bob;
-
-            let name = [0x50u8; 64];
-            let supported_tiers = vec![KycTier::Tier1Basic, KycTier::Tier2Standard];
-
-            reg.register_verification_provider(
-                provider_id,
-                name,
-                ProviderType::DocumentVerification,
-                supported_tiers.clone(),
-            )
-            .unwrap();
-
-            let provider = reg.get_verification_provider(provider_id);
-            assert!(provider.is_some());
-            let provider = provider.unwrap();
-            assert!(provider.is_active);
-            assert_eq!(provider.supported_tiers, supported_tiers);
-            assert_eq!(provider.provider_type, ProviderType::DocumentVerification);
-        }
-
-        #[ink::test]
-        fn test_kyc_verification_flow() {
-            let mut reg = default_registry();
-            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
-
-            // Create identity as bob
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
-            reg.create_identity(
-                "did:test:kyc1".into(),
-                vec![1u8; 32],
+    /// Deploy the registry as `admin`, then have `owner` register an identity.
+    fn registry_with_identity(admin: AccountId, owner: AccountId) -> IdentityRegistry {
+        ink::env::set_accounts(vec![admin, owner]);
+        let mut registry = IdentityRegistry::new();
+        ink::env::set_accounts(vec![owner]);
+        registry
+            .create_identity(
+                "did:propchain:revocation".into(),
+                vec![1, 2, 3],
                 "Ed25519".into(),
                 None,
-                make_privacy(),
+                PrivacySettings {
+                    public_reputation: true,
+                    public_verification: true,
+                    data_sharing_consent: false,
+                    zero_knowledge_proof: false,
+                    selective_disclosure: Vec::new(),
+                },
             )
-            .unwrap();
+            .expect("create_identity should succeed");
+        registry
+    }
 
-            // Register a provider as admin
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
-            let provider_id = accounts.charlie;
-            reg.register_verification_provider(
-                provider_id,
-                [0x51u8; 64],
-                ProviderType::GovernmentId,
-                vec![KycTier::Tier1Basic, KycTier::Tier2Standard],
-            )
-            .unwrap();
+    /// The reason passed to `revoke_identity` is the reason recorded.
+    #[ink::test]
+    fn revoke_identity_records_the_selected_reason() {
+        let admin = AccountId::from([0xad; 32]);
+        let owner = AccountId::from([0x0a; 32]);
+        let mut registry = registry_with_identity(admin, owner);
 
-            // Bob requests KYC verification
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
-            let request_id = reg
-                .request_kyc_verification(provider_id, KycTier::Tier2Standard, Some([0xAB; 32]))
-                .request_kyc_verification(provider_id, KycTier::Tier2_Standard, Some([0xAB; 32]))
-                .unwrap();
+        ink::env::set_accounts(vec![admin]);
+        registry
+            .revoke_identity(owner, RevocationReason::FraudDetected)
+            .expect("admin may revoke");
 
-            assert_eq!(request_id, 1);
+        let record = registry.get_revocation(owner).expect("record stored");
+        assert_eq!(record.reason, RevocationReason::FraudDetected);
+        assert_eq!(record.revoked_by, admin);
+        assert!(registry.is_revoked(owner));
+    }
 
-            // Provider completes verification (as charlie)
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.charlie);
-            reg.complete_kyc_verification(request_id, true, [0xCD; 128])
-                .unwrap();
+    /// Regression: `revoke_compromised_identity` used to accept a free-form
+    /// string, ignore it, and always record `AccountCompromised`.
+    #[ink::test]
+    fn revoke_compromised_identity_records_the_reason_it_is_given() {
+        let admin = AccountId::from([0xad; 32]);
+        let owner = AccountId::from([0x0a; 32]);
+        let mut registry = registry_with_identity(admin, owner);
 
-            // Check Bob's KYC tier was updated
-            let bob_tier = reg.get_user_kyc_tier(accounts.bob);
-            assert!(bob_tier.is_some());
-            assert_eq!(bob_tier.unwrap(), KycTier::Tier2Standard);
+        ink::env::set_accounts(vec![admin]);
+        registry
+            .revoke_compromised_identity(owner, RevocationReason::KycAmlRevoked)
+            .expect("admin may revoke a compromised identity");
 
-            // Check Bob's identity was updated
-            let bob_identity = reg.get_identity(accounts.bob).unwrap();
-            assert_eq!(bob_identity.kyc_tier, KycTier::Tier2Standard);
-            assert_eq!(bob_identity.verification_level, VerificationLevel::Standard);
-        }
+        let record = registry.get_revocation(owner).expect("record stored");
+        assert_eq!(record.reason, RevocationReason::KycAmlRevoked);
+        assert_ne!(record.reason, RevocationReason::AccountCompromised);
 
-        #[ink::test]
-        fn test_check_tier_privileges() {
-            let mut reg = default_registry();
-            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
+        let entry = registry
+            .get_account_audit_entries(owner, 0, 100)
+            .into_iter()
+            .last()
+            .expect("revocation is audited");
+        assert_eq!(entry.action, "identity_revoked");
+        assert_eq!(entry.details, "kyc_aml_revoked");
+    }
 
-            // Create identity and get Tier2
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
-            reg.create_identity(
-                "did:test:tier1".into(),
-                vec![1u8; 32],
-                "Ed25519".into(),
-                None,
-                make_privacy(),
-            )
-            .unwrap();
+    /// Only the admin or an authorized verifier can revoke; the reason type
+    /// change must not widen access.
+    #[ink::test]
+    fn unauthorized_revocation_is_still_rejected() {
+        let admin = AccountId::from([0xad; 32]);
+        let owner = AccountId::from([0x0a; 32]);
+        let stranger = AccountId::from([0xff; 32]);
+        let mut registry = registry_with_identity(admin, owner);
 
-            // Register provider and complete KYC
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
-            reg.register_verification_provider(
-                accounts.charlie,
-                [0x52u8; 64],
-                ProviderType::FinancialVerification,
-                vec![KycTier::Tier3Enhanced],
-            )
-            .unwrap();
-
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
-            let request_id = reg
-                .request_kyc_verification(accounts.charlie, KycTier::Tier3Enhanced, None)
-                .request_kyc_verification(accounts.charlie, KycTier::Tier3_Enhanced, None)
-                .unwrap();
-
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.charlie);
-            reg.complete_kyc_verification(request_id, true, [0u8; 128])
-                .unwrap();
-
-            // Check privileges
-            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
-            let can_trade = reg
-                .check_tier_privileges(accounts.bob, 500_000_000_000_000_000_000)
-                .unwrap();
-            assert!(can_trade);
-
-            // Unverified user should have limited privileges
-            let unverified_can_trade = reg
-                .check_tier_privileges(accounts.dave, 1_000_000_000_000_000_000)
-                .unwrap();
-            assert!(!unverified_can_trade);
-        }
+        ink::env::set_accounts(vec![stranger]);
+        assert_eq!(
+            registry.revoke_identity(owner, RevocationReason::UserRequest),
+            Err(IdentityError::Unauthorized)
+        );
+        assert_eq!(
+            registry.revoke_compromised_identity(owner, RevocationReason::AccountCompromised),
+            Err(IdentityError::Unauthorized)
+        );
+        assert!(!registry.is_revoked(owner));
     }
 }

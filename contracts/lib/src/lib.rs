@@ -1,3 +1,4 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unexpected_cfgs)]
 #![allow(clippy::needless_borrows_for_generic_args)]
@@ -11,15 +12,12 @@
 use ink::prelude::string::String;
 use ink::prelude::vec::Vec;
 use ink::storage::Mapping;
-
-// Re-export traits
-pub use propchain_traits::*;
-
-// Re-export reentrancy protection
-pub use reentrancy_guard::{ReentrancyError, ReentrancyGuard};
-
 // Import identity module
 use propchain_identity::propchain_identity::IdentityRegistryRef;
+// Re-export traits
+pub use propchain_traits::*;
+// Re-export reentrancy protection
+pub use reentrancy_guard::{ReentrancyError, ReentrancyGuard};
 
 // Export error handling utilities
 #[cfg(feature = "std")]
@@ -391,7 +389,13 @@ pub mod propchain_contracts {
 
     /// Cached analytics for efficient aggregate queries
     #[derive(
-        Debug, Clone, PartialEq, scale::Encode, scale::Decode, ink::storage::traits::StorageLayout,
+        Debug,
+        Clone,
+        PartialEq,
+        Default,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
     )]
     #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
     pub struct CachedAnalytics {
@@ -401,36 +405,21 @@ pub mod propchain_contracts {
         pub last_updated: u64,
     }
 
-    impl Default for CachedAnalytics {
-        fn default() -> Self {
-            Self {
-                total_valuation: 0,
-                total_size: 0,
-                property_count: 0,
-                last_updated: 0,
-            }
-        }
-    }
-
     /// Load time metrics for monitoring
     #[derive(
-        Debug, Clone, PartialEq, scale::Encode, scale::Decode, ink::storage::traits::StorageLayout,
+        Debug,
+        Clone,
+        PartialEq,
+        Default,
+        scale::Encode,
+        scale::Decode,
+        ink::storage::traits::StorageLayout,
     )]
     #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
     pub struct LoadMetrics {
         pub last_load_time: u64,
         pub average_load_time: u64,
         pub total_operations: u64,
-    }
-
-    impl Default for LoadMetrics {
-        fn default() -> Self {
-            Self {
-                last_load_time: 0,
-                average_load_time: 0,
-                total_operations: 0,
-            }
-        }
     }
 
     /// Gas metrics for monitoring
@@ -1316,8 +1305,10 @@ pub mod propchain_contracts {
                 fee_manager: None,
                 fractional: Mapping::default(),
                 access_control: {
-                    let mut ac = AccessControl::new(64);
-                    ac.bootstrap(caller, block_number, timestamp);
+                    let mut ac = AccessControl::new(64)
+                        .expect("cache_ttl_blocks is non-zero; infallible");
+                    ac.bootstrap(caller, block_number, timestamp)
+                        .expect("caller is the constructor sender; infallible");
                     let _ = ac.grant_role(caller, caller, Role::Verifier, block_number, timestamp);
                     let _ =
                         ac.grant_role(caller, caller, Role::PauseGuardian, block_number, timestamp);
@@ -1622,7 +1613,11 @@ pub mod propchain_contracts {
             }
             self.external_call_breakers.insert(dependency, &state);
         }
-
+        /// Returns the current circuit breaker state for a given external
+        /// dependency (e.g. failure count, whether it is currently open,
+        /// and when it will next allow calls through).
+        ///
+        /// Read-only; callable by anyone.
         #[ink(message)]
         pub fn get_external_dependency_breaker(
             &self,
@@ -1630,12 +1625,25 @@ pub mod propchain_contracts {
         ) -> CircuitBreakerState {
             self.circuit_state(dependency)
         }
-
+        /// Returns the global circuit breaker configuration (failure
+        /// threshold and cooldown period) applied to all external
+        /// dependencies.
+        ///
+        /// Read-only; callable by anyone.
         #[ink(message)]
         pub fn get_external_dependency_breaker_config(&self) -> CircuitBreakerConfig {
             self.external_call_config.clone()
         }
-
+        /// Updates the circuit breaker's failure threshold and cooldown
+        /// period, applied to all tracked external dependencies going
+        /// forward.
+        ///
+        /// Caller must hold the `Admin` role.
+        ///
+        /// # Errors
+        /// - `Error::Unauthorized` if the caller is not an admin.
+        /// - `Error::ValueOutOfBounds` if `failure_threshold` is `0` or
+        ///   greater than `255`, or if `cooldown_period_secs` is `0`.
         #[ink(message)]
         pub fn configure_external_dependency_breaker(
             &mut self,
@@ -1654,7 +1662,18 @@ pub mod propchain_contracts {
             };
             Ok(())
         }
-
+        /// Manually forces the circuit breaker for the given external
+        /// dependency into the open (tripped) state, immediately blocking
+        /// further calls to it until the configured cooldown elapses.
+        ///
+        /// Intended for incident response, e.g. proactively isolating a
+        /// dependency that is known to be misbehaving before it has
+        /// accumulated enough automatic failures to trip on its own.
+        ///
+        /// Caller must hold the `Admin` role.
+        ///
+        /// # Errors
+        /// - `Error::Unauthorized` if the caller is not an admin.
         #[ink(message)]
         pub fn trip_external_dependency_breaker(
             &mut self,
@@ -1675,7 +1694,15 @@ pub mod propchain_contracts {
             self.external_call_breakers.insert(dependency, &state);
             Ok(())
         }
-
+        /// Resets the circuit breaker for the given external dependency
+        /// back to its closed (healthy) default state, immediately
+        /// allowing calls to it again. The cumulative `total_failures`
+        /// counter is preserved for auditing purposes.
+        ///
+        /// Caller must hold the `Admin` role.
+        ///
+        /// # Errors
+        /// - `Error::Unauthorized` if the caller is not an admin.
         #[ink(message)]
         pub fn reset_external_dependency_breaker(
             &mut self,
@@ -2248,7 +2275,16 @@ pub mod propchain_contracts {
         pub fn get_pause_state(&self) -> PauseInfo {
             self.pause_info.clone()
         }
-
+        /// Grants `role` to `account`, giving it the permissions associated
+        /// with that role (and any permissions inherited from it).
+        /// Emits an audit log entry recording the grant.
+        ///
+        /// Caller must hold the `Admin` role (or a role that inherits from
+        /// it).
+        ///
+        /// # Errors
+        /// - `Error::ZeroAddress` if `account` is the zero address.
+        /// - `Error::Unauthorized` if the caller does not hold `Admin`.
         #[ink(message)]
         pub fn grant_role(&mut self, account: AccountId, role: Role) -> Result<(), Error> {
             Self::ensure_not_zero_address(account)?;
@@ -2280,7 +2316,15 @@ pub mod propchain_contracts {
             );
             Ok(())
         }
-
+        /// Revokes `role` from `account`, removing the permissions directly
+        /// associated with that role. Emits an audit log entry recording
+        /// the revocation.
+        ///
+        /// Caller must hold the `Admin` role (or a role that inherits from
+        /// it).
+        ///
+        /// # Errors
+        /// - `Error::Unauthorized` if the caller does not hold `Admin`.
         #[ink(message)]
         pub fn revoke_role(&mut self, account: AccountId, role: Role) -> Result<(), Error> {
             let caller = self.env().caller();
@@ -2311,12 +2355,19 @@ pub mod propchain_contracts {
             );
             Ok(())
         }
-
+        /// Returns whether `account` holds `role`, either directly or by
+        /// inheriting it from an ancestor role in the role hierarchy.
+        ///
+        /// Read-only; callable by anyone.
         #[ink(message)]
         pub fn has_role(&self, account: AccountId, role: Role) -> bool {
             self.access_control.has_role(account, role)
         }
-
+        /// Returns the access-control audit log entry with the given `id`
+        /// (e.g. a role grant/revoke or permission change), or `None` if no
+        /// entry exists with that id.
+        ///
+        /// Read-only; callable by anyone.
         #[ink(message)]
         pub fn get_permission_audit_entry(&self, id: u64) -> Option<PermissionAuditEntry> {
             self.access_control.get_audit_entry(id)
@@ -4230,28 +4281,83 @@ pub mod propchain_contracts {
         }
     }
 
+    // =========================================================================
+    // Kani harnesses
+    //
+    // These prove properties of `PropertyRegistry`'s own input-validation
+    // guards. They deliberately do not attempt to model storage or the chain
+    // environment: a harness over storage-backed state would have to stand up
+    // the whole environment to say anything, and would prove less per line than
+    // the guards below do.
+    //
+    // The model-level harnesses in `verification/invariants.rs` cover balance
+    // conservation, role checks and oracle staleness, but those prove local
+    // stand-in types, not this contract. Read that module's header before
+    // treating a green run as assurance about `PropertyRegistry`.
+    // =========================================================================
     #[cfg(kani)]
     mod verification {
         use super::*;
 
+        // `ensure_not_zero_address` and `ensure_not_self` are the only guards
+        // in this contract that Kani can discharge exactly: they are pure
+        // functions of their arguments, with no storage, no `self.env()`, and
+        // no allocation.
+        //
+        // Each is proved in *both* directions on purpose. Proving only the
+        // rejection direction is close to vacuous — it is implied by reading
+        // the body. The `Ok` direction is the one that carries information,
+        // because it rules out a guard that has drifted over-broad and started
+        // rejecting legitimate callers, which is the failure mode that would
+        // otherwise only ever show up in production.
+
+        /// The zero address is rejected, for the one input that is the zero
+        /// address.
         #[kani::proof]
-        fn verify_arithmetic_overflow() {
-            let a: u64 = kani::any();
-            let b: u64 = kani::any();
-            // Verify that addition is safe
-            if a < 100 && b < 100 {
-                assert!(a + b < 200);
-            }
+        fn prove_zero_address_is_always_rejected() {
+            let raw: [u8; 32] = kani::any();
+            kani::assume(raw == [0u8; 32]);
+            assert_eq!(
+                PropertyRegistry::ensure_not_zero_address(AccountId::from(raw)),
+                Err(Error::ZeroAddress)
+            );
         }
 
+        /// No other address is rejected. This is the direction that can fail.
         #[kani::proof]
-        fn verify_property_info_struct() {
-            let id: u64 = kani::any();
-            // Verify PropertyInfo layout/safety if needed
-            // This is a placeholder for checking structural invariants
-            if id > 0 {
-                assert!(id > 0);
-            }
+        fn prove_every_non_zero_address_is_accepted() {
+            let raw: [u8; 32] = kani::any();
+            // Exactly the negation of the guard's own condition, so this
+            // explores all 2^256 - 1 remaining addresses.
+            kani::assume(raw != [0u8; 32]);
+            assert!(PropertyRegistry::ensure_not_zero_address(AccountId::from(raw)).is_ok());
+        }
+
+        /// A caller equal to the target is rejected.
+        #[kani::proof]
+        fn prove_self_transfer_is_always_rejected() {
+            let raw: [u8; 32] = kani::any();
+            let account = AccountId::from(raw);
+            assert_eq!(
+                PropertyRegistry::ensure_not_self(account, account),
+                Err(Error::SelfTransferNotAllowed)
+            );
+        }
+
+        /// Distinct caller and target are accepted, for every such pair
+        /// including the zero address on either side.
+        #[kani::proof]
+        fn prove_distinct_caller_and_target_are_accepted() {
+            let caller_raw: [u8; 32] = kani::any();
+            let target_raw: [u8; 32] = kani::any();
+            kani::assume(caller_raw != target_raw);
+            assert!(
+                PropertyRegistry::ensure_not_self(
+                    AccountId::from(caller_raw),
+                    AccountId::from(target_raw)
+                )
+                .is_ok()
+            );
         }
     }
 
@@ -4483,7 +4589,7 @@ pub mod propchain_contracts {
 
         /// Rejects the zero address (all 32 bytes == 0x00).
         fn ensure_not_zero_address(account: AccountId) -> Result<(), Error> {
-            if account == AccountId::from([0x0; 32]) {
+            if account == AccountId::from([0x0u8; 32]) {
                 return Err(Error::ZeroAddress);
             }
             Ok(())
@@ -4650,14 +4756,15 @@ pub mod propchain_contracts {
 
 #[cfg(test)]
 mod tests_pause {
-    use super::propchain_contracts::{Error, ExternalDependency, PropertyRegistry};
     use ink::primitives::AccountId;
     use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, ExternalDependency, PropertyRegistry};
 
     #[ink::test]
     fn test_pause_resume_flow() {
         let mut contract = PropertyRegistry::new();
-        let _admin = AccountId::from([0x1; 32]);
+        let _admin = AccountId::from([0x1u8; 32]);
 
         // 1. Verify initial state
         assert!(!contract.get_pause_state().paused);
@@ -4693,7 +4800,7 @@ mod tests_pause {
 
         // In simple unit testing here, tracking caller changes requires `ink::env::test::set_caller`.
         // Let's simulate a second account approval.
-        let account2 = AccountId::from([0x2; 32]);
+        let account2 = AccountId::from([0x2u8; 32]);
         ink::env::test::set_caller::<ink::env::DefaultEnvironment>(contract.admin());
         assert!(contract.set_pause_guardian(account2, true).is_ok());
 
@@ -4708,7 +4815,7 @@ mod tests_pause {
     #[ink::test]
     fn test_oracle_circuit_breaker_blocks_and_resets_external_calls() {
         let mut contract = PropertyRegistry::new();
-        let oracle = AccountId::from([0x9; 32]);
+        let oracle = AccountId::from([0x9u8; 32]);
 
         let metadata = PropertyMetadata {
             location: "Breaker Street".into(),
@@ -4749,7 +4856,7 @@ mod tests_pause {
     #[ink::test]
     fn test_compliance_circuit_breaker_blocks_registration() {
         let mut contract = PropertyRegistry::new();
-        let registry = AccountId::from([0x7; 32]);
+        let registry = AccountId::from([0x7u8; 32]);
 
         contract
             .set_compliance_registry(Some(registry))
@@ -4772,3 +4879,228 @@ mod tests_pause {
         );
     }
 }
+
+// Fallback off-chain coverage for the `register_property` flow and the
+// value-bearing paths around it (issue #975).
+//
+// Decision record: the only integration suite exercising this aggregate
+// (`tests/integration_tests.rs`) is gated behind `--features e2e-tests`
+// because ink! e2e tests require a live substrate node, which none of the
+// repo's documented CI commands provide. Rather than wiring node-dependent
+// tests into the default run, these unit-level fallbacks pin the same
+// flows with the in-process `ink::test` backend so that
+// `cargo test --workspace` always covers them.
+#[cfg(test)]
+mod registry_fallback_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry};
+
+    fn metadata(location: &str) -> PropertyMetadata {
+        PropertyMetadata {
+            location: location.into(),
+            size: 100,
+            legal_description: "Fallback coverage deed".into(),
+            valuation: 5_000,
+            documents_url: "ipfs://fallback".into(),
+        }
+    }
+
+    #[ink::test]
+    fn register_property_flow_runs_in_the_default_test_suite() {
+        let mut contract = PropertyRegistry::new();
+        let owner = test::default_accounts::<DefaultEnvironment>().alice;
+
+        let first = contract
+            .register_property(metadata("Fallback One"))
+            .expect("first registration");
+        let second = contract
+            .register_property(metadata("Fallback Two"))
+            .expect("second registration");
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert_eq!(contract.property_count(), 2);
+
+        let stored = contract.get_property(first).expect("should exist");
+        assert_eq!(stored.owner, owner);
+        assert_eq!(stored.metadata.location, "Fallback One");
+        assert_eq!(stored.metadata.valuation, 5_000);
+
+        let owned = contract.get_owner_properties(owner);
+        assert_eq!(owned, vec![1, 2]);
+    }
+
+    #[ink::test]
+    fn register_property_rejects_invalid_metadata() {
+        let mut contract = PropertyRegistry::new();
+
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "".into(),
+                size: 100,
+                legal_description: "Missing location".into(),
+                valuation: 5_000,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "Too Small".into(),
+                size: 0,
+                legal_description: "Below MIN_PROPERTY_SIZE".into(),
+                valuation: 5_000,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "No Value".into(),
+                size: 100,
+                legal_description: "Below MIN_VALUATION".into(),
+                valuation: 0,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(contract.property_count(), 0);
+    }
+
+    #[ink::test]
+    fn transfer_property_updates_owner_mappings_and_gates_callers() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Transferable"))
+            .expect("registration");
+
+        // A third party cannot move someone else's property.
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(
+            contract.transfer_property(property_id, accounts.bob),
+            Err(Error::Unauthorized)
+        );
+
+        // The current owner can.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        contract
+            .transfer_property(property_id, accounts.bob)
+            .expect("transfer");
+
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.bob
+        );
+        assert!(contract.get_owner_properties(accounts.alice).is_empty());
+        assert_eq!(
+            contract.get_owner_properties(accounts.bob),
+            vec![property_id]
+        );
+
+        // And the new owner can pass it on again.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        contract
+            .transfer_property(property_id, accounts.charlie)
+            .expect("re-transfer");
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.charlie
+        );
+    }
+
+    #[ink::test]
+    fn escrow_lifecycle_covers_release_refund_and_authorization() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Escrowed"))
+            .expect("registration");
+
+        // Seller-side validation errors.
+        assert_eq!(
+            contract.create_escrow(999, accounts.bob, 1_000),
+            Err(Error::PropertyNotFound)
+        );
+        assert_eq!(
+            contract.create_escrow(property_id, accounts.bob, 0),
+            Err(Error::ValueOutOfBounds)
+        );
+
+        let escrow_id = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("escrow creation");
+        let escrow = contract.get_escrow(escrow_id).expect("should exist");
+        assert_eq!(escrow.buyer, accounts.bob);
+        assert_eq!(escrow.seller, accounts.alice);
+        assert!(!escrow.released);
+
+        // Third parties can neither release nor refund.
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(contract.release_escrow(escrow_id), Err(Error::Unauthorized));
+        assert_eq!(contract.refund_escrow(escrow_id), Err(Error::Unauthorized));
+
+        // The seller refunds; the escrow is then closed for good.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        contract.refund_escrow(escrow_id).expect("refund");
+        assert!(
+            contract
+                .get_escrow(escrow_id)
+                .expect("should exist")
+                .released
+        );
+        assert_eq!(
+            contract.refund_escrow(escrow_id),
+            Err(Error::EscrowAlreadyReleased)
+        );
+    }
+
+    #[ink::test]
+    fn escrow_release_by_buyer_surfaces_the_self_transfer_guard() {
+        // Known defect (documented here so a fix cannot slip silently):
+        // release_escrow delegates to transfer_property(property, buyer)
+        // while the caller IS the buyer, so ensure_not_self rejects every
+        // release with SelfTransferNotAllowed. The happy path cannot be
+        // exercised until release_escrow routes the ownership move through
+        // an internal helper that skips the caller==recipient guard.
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Sold Via Escrow"))
+            .expect("registration");
+        let escrow_id = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("escrow creation");
+
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            contract.release_escrow(escrow_id),
+            Err(Error::SelfTransferNotAllowed)
+        );
+
+        // Nothing moved: ownership and escrow state are untouched.
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.alice
+        );
+        assert!(
+            !contract
+                .get_escrow(escrow_id)
+                .expect("should exist")
+                .released
+        );
+    }
+}
+
+#[cfg(kani)]
+mod verification;

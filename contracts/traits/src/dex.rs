@@ -3,11 +3,12 @@
 //! This module contains all types related to the decentralized exchange,
 //! order book, liquidity pools, governance, and cross-chain trading.
 
-use crate::bridge::BridgeFeeQuote;
-use crate::property::{ChainId, TokenId};
 use ink::prelude::string::String;
 use ink::prelude::vec::Vec;
 use ink::primitives::AccountId;
+
+use crate::bridge::BridgeFeeQuote;
+use crate::property::{ChainId, TokenId};
 
 // =========================================================================
 // Order and Trading Types
@@ -92,6 +93,9 @@ pub struct LiquidityPool {
     pub reserve_quote: u128,
     pub total_lp_shares: u128,
     pub fee_bips: u32,
+    /// Default slippage cap in basis points enforced when a swap omits its
+    /// min-out (Issue #1115). Exposed via `get_pool_max_slippage`.
+    pub max_slippage_bps: u32,
     pub reward_index: u128,
     pub cumulative_volume: u128,
     pub last_price: u128,

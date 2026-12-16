@@ -1,281 +1,157 @@
 # Contributing to PropChain Smart Contracts
 
-Thank you for your interest in contributing to PropChain Smart Contracts! This guide will help you get started with contributing to our Rust-based smart contract system.
+Thank you for helping make PropChain better!  This guide covers the process
+for reporting issues, proposing changes, and submitting pull requests.
 
-## 🚀 Getting Started
+## Table of Contents
 
-### Prerequisites
-
-Before you start contributing, make sure you have:
-
-- **Rust** 1.70+ installed with stable toolchain
-- **cargo-contract** CLI for ink! smart contract development
-- **Git** for version control
-- Basic understanding of **Rust** and **ink!** framework
-- Familiarity with **Substrate/Polkadot** ecosystem
-
-### Setup
-
-1. **Fork the repository**
-   ```bash
-   # Fork on GitHub, then clone your fork
-   git clone https://github.com/YOUR_USERNAME/PropChain-contract.git
-   cd PropChain-contract
-   ```
-
-2. **Install development tools**
-   ```bash
-   # Install Rust (if not already installed)
-   curl https://sh.rustup.rs -sSf | sh
-   
-   # Install cargo-contract
-   cargo install cargo-contract --locked
-   
-   # Add WASM target
-   rustup target add wasm32-unknown-unknown
-   ```
-
-3. **Set up your development environment**
-   ```bash
-   # Build the contracts
-   cargo contract build
-   
-   # Run tests to ensure everything works
-   cargo test
-   ```
-
-## 📋 Contribution Types
-
-We welcome various types of contributions:
-
-### 🐛 Bug Reports
-- Use the [Bug Report Template](.github/ISSUE_TEMPLATE/bug_report.md)
-- Include detailed reproduction steps
-- Provide environment details (Rust version, OS, etc.)
-- Add relevant logs or error messages
-
-### 💡 Feature Requests
-- Use the [Feature Request Template](.github/ISSUE_TEMPLATE/feature_request.md)
-- Describe the use case and motivation
-- Consider the impact on existing functionality
-- Suggest implementation approach if possible
-
-### 🔧 Code Contributions
-- **Bug fixes** - Resolve existing issues
-- **New features** - Implement approved functionality
-- **Documentation** - Improve code comments and docs
-- **Tests** - Add or improve test coverage
-- **Optimizations** - Performance improvements
-
-## 🛠️ Development Workflow
-
-### 1. Create a Branch
-```bash
-# Create a feature branch from main
-git checkout -b feature/your-feature-name
-
-# Or for bug fixes
-git checkout -b fix/issue-number-description
-```
-
-### 2. Make Changes
-- Follow our [Code Style Guidelines](#code-style)
-- Write tests for new functionality
-- Update documentation as needed
-- Ensure all tests pass
-
-### 3. Test Your Changes
-```bash
-# Run all tests
-cargo test
-
-# Run contract-specific tests
-cargo contract test
-
-# Build in release mode to check for warnings
-cargo contract build --release
-
-# Run clippy for linting
-cargo clippy -- -D warnings
-
-# Format code
-cargo fmt
-```
-
-### 4. Commit Your Changes
-```bash
-# Stage your changes
-git add .
-
-# Commit with descriptive message
-git commit -m "feat: add property tokenization feature
-
-- Implement NFT minting for real estate properties
-- Add metadata storage for property details
-- Include comprehensive unit tests
-
-Fixes #123"
-```
-
-### 5. Push and Create PR
-```bash
-# Push to your fork
-git push origin feature/your-feature-name
-
-# Create Pull Request on GitHub
-```
-
-## 📝 Code Style Guidelines
-
-### Rust Standards
-- Follow [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/)
-- Use `cargo fmt` for consistent formatting
-- Run `cargo clippy` and fix all warnings
-- Prefer `unwrap()` only when you're certain it won't panic
-
-### ink! Smart Contract Best Practices
-- Keep contract logic simple and gas-efficient
-- Use proper error handling with `Result` types
-- Implement proper access control with `#[ink(message)]` modifiers
-- Add comprehensive documentation for public functions
-- Consider storage optimization for on-chain data
-
-### Naming Conventions
-```rust
-// Contract names: PascalCase
-pub struct PropertyRegistry { ... }
-
-// Functions: snake_case
-#[ink(message)]
-pub fn register_property(&mut self, property_id: AccountId) { ... }
-
-// Types: PascalCase
-pub type PropertyId = AccountId;
-
-// Constants: SCREAMING_SNAKE_CASE
-pub const MAX_PROPERTIES: u32 = 1000;
-```
-
-### Documentation
-```rust
-/// Registers a new property in the registry.
-///
-/// # Arguments
-///
-/// * `property_id` - The unique identifier for the property
-/// * `metadata` - Property metadata including location and details
-///
-/// # Returns
-///
-/// Returns `Result<(), Error>` indicating success or failure
-///
-/// # Example
-///
-/// ```rust
-/// let result = contract.register_property(property_id, metadata);
-/// assert!(result.is_ok());
-/// ```
-#[ink(message)]
-pub fn register_property(&mut self, property_id: AccountId) -> Result<(), Error> {
-    // implementation
-}
-```
-
-## 🧪 Testing Guidelines
-
-### Unit Tests
-- Write tests for all public functions
-- Test both success and error cases
-- Use descriptive test names
-- Mock external dependencies when needed
-
-```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_register_property_succeeds() {
-        // Arrange
-        let mut contract = PropertyRegistry::new();
-        let property_id = AccountId::from([0x1; 32]);
-        
-        // Act
-        let result = contract.register_property(property_id);
-        
-        // Assert
-        assert!(result.is_ok());
-    }
-}
-```
-
-### Integration Tests
-- Test contract interactions
-- Verify gas usage is reasonable
-- Test edge cases and boundary conditions
-
-## 📋 Pull Request Process
-
-### Before Submitting
-- [ ] All tests pass (`cargo test`)
-- [ ] Code is formatted (`cargo fmt`)
-- [ ] No clippy warnings (`cargo clippy`)
-- [ ] Documentation is updated
-- [ ] CHANGELOG.md is updated (if applicable)
-
-### PR Description
-Your PR should include:
-- **Title**: Clear and descriptive
-- **Description**: What changes were made and why
-- **Testing**: How you tested the changes
-- **Screenshots**: If UI changes are involved
-- **Breaking Changes**: Clearly highlight any breaking changes
-
-### Review Process
-1. **Automated Checks**: CI/CD pipeline runs tests and linting
-2. **Peer Review**: At least one maintainer must review
-3. **Security Review**: For sensitive changes
-4. **Approval**: Merge after all requirements are met
-
-## 🔒 Security Considerations
-
-- Never commit private keys or sensitive data
-- Follow secure coding practices for smart contracts
-- Consider gas optimization and DoS protection
-- Report security vulnerabilities privately
-
-## 📚 Resources
-
-### Development Tools
-- [ink! Documentation](https://use.ink/)
-- [Substrate Documentation](https://substrate.io/)
-- [Rust Book](https://doc.rust-lang.org/book/)
-
-### Community
-- [Polkadot Discord](https://discord.gg/polkadot)
-- [Substrate Stack Exchange](https://substrate.stackexchange.com/)
-- [Rust Users Forum](https://users.rust-lang.org/)
-
-## 🏆 Recognition
-
-Contributors are recognized in:
-- README.md contributors section
-- Release notes for significant contributions
-- Annual contributor appreciation post
-
-## 📞 Get Help
-
-If you need help with contributing:
-- **Discord**: [PropChain Community](https://discord.gg/propchain)
-- **GitHub Issues**: Tag maintainers for questions
-- **Email**: dev@propchain.io
-
-## 📄 License
-
-By contributing, you agree that your contributions will be licensed under the same license as the project (MIT License).
+1. [Code of Conduct](#code-of-conduct)
+2. [Reporting Issues](#reporting-issues)
+3. [Development Workflow](#development-workflow)
+4. [Pull Request Guidelines](#pull-request-guidelines)
+5. [Code Style](#code-style)
+6. [Testing Requirements](#testing-requirements)
+7. [Documentation Requirements](#documentation-requirements)
 
 ---
 
-Thank you for contributing to PropChain Smart Contracts! 🎉
+## Code of Conduct
 
-Your contributions help make decentralized real estate a reality.
+All contributors are expected to be respectful and professional.
+Harassment or discriminatory behaviour will not be tolerated.
+
+---
+
+## Reporting Issues
+
+1. Search [existing issues](https://github.com/MettaChain/PropChain-contract/issues)
+   before opening a new one.
+2. Use the appropriate issue template (bug report, feature request, etc.).
+3. Include a minimal reproduction case for bugs.
+4. Tag issues with the relevant contract name (e.g. `lending`, `insurance`).
+
+---
+
+## Development Workflow
+
+```bash
+# 1. Fork the repository and clone your fork
+git clone https://github.com/<your-username>/PropChain-contract.git
+cd PropChain-contract
+
+# 2. Create a feature branch
+git checkout -b feat/my-feature
+
+# 3. Make your changes, then run the full test suite
+cargo test --all-features --workspace
+
+# 4. Check formatting and lints
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+
+# 5. Commit with a clear message
+git commit -m "feat(lending): add amortization schedule support"
+
+# 6. Push and open a pull request against `main`
+git push -u origin feat/my-feature
+```
+
+For full setup instructions see [DEVELOPMENT.md](./DEVELOPMENT.md).
+
+---
+
+## Pull Request Guidelines
+
+- **One concern per PR** — keep changes focused.
+- **Title format**: `type(scope): short description`
+  - Types: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`
+  - Example: `fix(lending): prevent zero-division in borrow_rate`
+- Fill in the [PR template](.github/pull_request_template.md) completely.
+- All CI checks must pass before merge:
+  - `cargo fmt --check`
+  - `cargo clippy -- -D warnings`
+  - `cargo test --all-features --workspace`
+  - ARCHITECTURE.md link check
+
+### Review Process
+
+1. At least one maintainer approval is required.
+2. Address all review comments before requesting re-review.
+3. Squash commits before merge (maintainers may squash on merge).
+
+---
+
+## Code Style
+
+### Formatting
+
+The project uses **stable** `rustfmt` for general formatting and **nightly**
+`rustfmt` with `format_macro_matchers = true` for ink! macro bodies.
+
+```bash
+# Format all code (stable)
+cargo fmt
+
+# Format ink! macros (nightly — required for macro-heavy files)
+cargo +nightly fmt
+```
+
+See `rustfmt.toml` in the repo root for the full configuration.
+
+### Clippy
+
+All Clippy warnings are treated as errors in CI.  Run locally with:
+
+```bash
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+### Naming Conventions
+
+| Item | Convention | Example |
+|------|-----------|---------|
+| Types / Traits | `PascalCase` | `LoanApplication` |
+| Functions / Methods | `snake_case` | `apply_for_loan` |
+| Constants | `SCREAMING_SNAKE_CASE` | `MAX_LTV_RATIO` |
+| Storage fields | `snake_case` | `loan_count` |
+
+---
+
+## Testing Requirements
+
+- **Every new feature** must include unit tests.
+- **Every bug fix** must include a regression test.
+- Tests live alongside their module (`mod tests` inside `lib.rs`) **or** in
+  a dedicated `tests/` directory for larger suites.
+- See the [lending test module layout](./contracts/lending/README.md#test-module-layout)
+  for the project's three-layer test organisation pattern.
+
+Run the test suite:
+
+```bash
+cargo test --all-features --workspace
+```
+
+---
+
+## Documentation Requirements
+
+- All public `fn`, `struct`, `enum`, and `mod` items must have rustdoc
+  comments (`///`).
+- `mod tests` blocks must include a rustdoc header describing the test
+  group's purpose and scope.
+- Update `ARCHITECTURE.md` if your change affects the high-level design.
+- Verify all links in `ARCHITECTURE.md` still resolve after your change:
+
+```bash
+python3 scripts/verify_doc_sync.sh  # or the inline CI check
+```
+
+---
+
+## Getting Help
+
+- Open a [GitHub Discussion](https://github.com/MettaChain/PropChain-contract/discussions)
+  for questions.
+- Join the PropChain [Discord](https://discord.gg/propchain) for real-time help.
+- Email the maintainers: contracts@propchain.io

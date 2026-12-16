@@ -1,10 +1,13 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std, no_main)]
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::needless_borrows_for_generic_args,
-    clippy::too_many_arguments
+    clippy::too_many_arguments,
+    clippy::empty_line_after_doc_comments,
+    dead_code
 )]
 
 use ink::storage::Mapping;
@@ -15,12 +18,26 @@ mod risk_assessment;
 // Fraud Detection System (Task #258)
 mod fraud_detection;
 
+// Premium calculation engine (Issue #1162)
+//
+// This is an ordinary module. It used to be `include!()`-ed textually into
+// `mod propchain_insurance`, which meant the file could not be addressed by
+// path, the six types it works on had to happen to be in scope in the contract
+// module, and adding a `mod premium_engine;` declaration anywhere was a
+// duplicate-definition build break guarded only by a comment. With a real
+// declaration the engine is reachable as `crate::premium_engine`, and the
+// `premium_engine_is_declared_exactly_once` test in the module enforces the
+// single-declaration rule that the comment used to describe.
+pub mod premium_engine;
+
 /// Decentralized Property Insurance Platform
 #[ink::contract]
-mod propchain_insurance {
-    use super::*;
-    use ink::prelude::{string::String, vec::Vec};
+pub mod propchain_insurance {
+    use ink::prelude::string::String;
+    use ink::prelude::vec::Vec;
     use propchain_traits::{non_reentrant, ReentrancyError, ReentrancyGuard};
+
+    use super::*;
 
     // Error types extracted to errors.rs (Issue #101)
     include!("errors.rs");
@@ -34,13 +51,53 @@ mod propchain_insurance {
     // Data types extracted to types.rs (Issue #101)
     include!("types.rs");
 
-    // Risk Assessment Model (Task #254)
-    use crate::risk_assessment::risk_model;
+    // ── Claim Trigger Events (Issue #249) ────────────────────────────────
+    #[ink(event)]
+    pub struct ClaimTriggerRegistered {
+        #[ink(topic)]
+        pub trigger_id: u64,
+        #[ink(topic)]
+        pub policy_id: u64,
+        pub metric: TriggerMetric,
+        pub threshold: i128,
+    }
 
+    #[ink(event)]
+    pub struct ClaimTriggerDeactivated {
+        #[ink(topic)]
+        pub trigger_id: u64,
+        #[ink(topic)]
+        pub policy_id: u64,
+    }
+
+    #[ink(event)]
+    pub struct OracleEventReceived {
+        #[ink(topic)]
+        pub trigger_id: u64,
+        #[ink(topic)]
+        pub oracle: AccountId,
+        pub observed_value: u128,
+        pub threshold_met: bool,
+        pub timestamp: u64,
+    }
+
+    #[ink(event)]
+    pub struct ClaimAutoPaid {
+        #[ink(topic)]
+        pub trigger_id: u64,
+        #[ink(topic)]
+        pub claim_id: u64,
+        #[ink(topic)]
+        pub policy_id: u64,
+        pub payout_amount: u128,
+        pub timestamp: u64,
+    }
+
+    // Risk Assessment Model (Task #254)
     // Fraud Detection System (Task #258)
     use crate::fraud_detection::fraud_detection;
-    // Premium calculation engine
-    mod premium_engine;
+    use crate::premium_engine::calculate_dynamic_premium;
+    use crate::risk_assessment::risk_model;
 
     #[ink(storage)]
     pub struct PropertyInsurance {
@@ -590,56 +647,61 @@ mod propchain_insurance {
             Ok(pool_id)
         }
 
-        /// Provide liquidity to a pool
+        /// Provide liquidity to a pool.
+        ///
+        /// The caller must attach native tokens as the liquidity deposit.
+        /// Wrapped in a reentrancy guard to prevent reentrant value-receive attacks.
         #[ink(message, payable)]
         pub fn provide_pool_liquidity(&mut self, pool_id: u64) -> Result<(), InsuranceError> {
-            let caller = self.env().caller();
-            let amount = self.env().transferred_value();
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                let amount = self.env().transferred_value();
 
-            let mut pool = self
-                .pools
-                .get(&pool_id)
-                .ok_or(InsuranceError::PoolNotFound)?;
-            if !pool.is_active {
-                return Err(InsuranceError::PoolNotFound);
-            }
+                let mut pool = self
+                    .pools
+                    .get(&pool_id)
+                    .ok_or(InsuranceError::PoolNotFound)?;
+                if !pool.is_active {
+                    return Err(InsuranceError::PoolNotFound);
+                }
 
-            pool.total_capital += amount;
-            pool.available_capital += amount;
-            self.pools.insert(&pool_id, &pool);
+                pool.total_capital += amount;
+                pool.available_capital += amount;
+                self.pools.insert(&pool_id, &pool);
 
-            // Update liquidity provider record
-            let key = (pool_id, caller);
-            let mut provider =
-                self.liquidity_providers
-                    .get(&key)
-                    .unwrap_or(PoolLiquidityProvider {
-                        provider: caller,
-                        pool_id,
-                        deposited_amount: 0,
-                        share_percentage: 0,
-                        deposited_at: self.env().block_timestamp(),
-                        last_reward_claim: self.env().block_timestamp(),
-                        accumulated_rewards: 0,
-                    });
-            provider.deposited_amount += amount;
-            self.liquidity_providers.insert(&key, &provider);
+                // Update liquidity provider record
+                let key = (pool_id, caller);
+                let mut provider =
+                    self.liquidity_providers
+                        .get(&key)
+                        .unwrap_or(PoolLiquidityProvider {
+                            provider: caller,
+                            pool_id,
+                            deposited_amount: 0,
+                            share_percentage: 0,
+                            deposited_at: self.env().block_timestamp(),
+                            last_reward_claim: self.env().block_timestamp(),
+                            accumulated_rewards: 0,
+                        });
+                provider.deposited_amount += amount;
+                self.liquidity_providers.insert(&key, &provider);
 
-            // Track providers per pool
-            let mut providers = self.pool_providers.get(&pool_id).unwrap_or_default();
-            if !providers.contains(&caller) {
-                providers.push(caller);
-                self.pool_providers.insert(&pool_id, &providers);
-            }
+                // Track providers per pool
+                let mut providers = self.pool_providers.get(&pool_id).unwrap_or_default();
+                if !providers.contains(&caller) {
+                    providers.push(caller);
+                    self.pool_providers.insert(&pool_id, &providers);
+                }
 
-            self.env().emit_event(PoolCapitalized {
-                pool_id,
-                provider: caller,
-                amount,
-                timestamp: self.env().block_timestamp(),
-            });
+                self.env().emit_event(PoolCapitalized {
+                    pool_id,
+                    provider: caller,
+                    amount,
+                    timestamp: self.env().block_timestamp(),
+                });
 
-            Ok(())
+                Ok(())
+            })
         }
 
         // =====================================================================
@@ -714,6 +776,7 @@ mod propchain_insurance {
                     claim_free_years: 0,
                     has_safety_features: false,
                     loyalty_years: 0,
+                    recent_claims_count: 0,
                 },
             )
         }
@@ -740,7 +803,7 @@ mod propchain_insurance {
             let actuarial_model = self.get_actuarial_model_for_coverage(&coverage_type);
 
             // Use the premium engine for dynamic calculation
-            let calculation = premium_engine::calculate_dynamic_premium(
+            let calculation = calculate_dynamic_premium(
                 &assessment,
                 coverage_amount,
                 &coverage_type,
@@ -757,7 +820,10 @@ mod propchain_insurance {
         // POLICY MANAGEMENT
         // =====================================================================
 
-        /// Create an insurance policy (policyholder pays premium)
+        /// Create an insurance policy (policyholder pays premium).
+        ///
+        /// The caller must attach native tokens equal to or exceeding the
+        /// calculated annual premium. Wrapped in a reentrancy guard.
         #[ink(message, payable)]
         pub fn create_policy(
             &mut self,
@@ -768,103 +834,106 @@ mod propchain_insurance {
             duration_seconds: u64,
             metadata_url: String,
         ) -> Result<u64, InsuranceError> {
-            let caller = self.env().caller();
-            let paid = self.env().transferred_value();
-            let now = self.env().block_timestamp();
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                let paid = self.env().transferred_value();
+                let now = self.env().block_timestamp();
 
-            // Validate pool
-            let mut pool = self
-                .pools
-                .get(&pool_id)
-                .ok_or(InsuranceError::PoolNotFound)?;
-            if !pool.is_active {
-                return Err(InsuranceError::PoolNotFound);
-            }
+                // Validate pool
+                let mut pool = self
+                    .pools
+                    .get(&pool_id)
+                    .ok_or(InsuranceError::PoolNotFound)?;
+                if !pool.is_active {
+                    return Err(InsuranceError::PoolNotFound);
+                }
 
-            // Check pool has enough capital for coverage
-            let max_exposure = pool
-                .available_capital
-                .saturating_mul(pool.max_coverage_ratio as u128)
-                / 10_000;
-            if coverage_amount > max_exposure {
-                return Err(InsuranceError::InsufficientPoolFunds);
-            }
+                // Check pool has enough capital for coverage
+                let max_exposure = pool
+                    .available_capital
+                    .saturating_mul(pool.max_coverage_ratio as u128)
+                    / 10_000;
+                if coverage_amount > max_exposure {
+                    return Err(InsuranceError::InsufficientPoolFunds);
+                }
 
-            // Get risk assessment
-            let assessment = self
-                .risk_assessments
-                .get(&property_id)
-                .ok_or(InsuranceError::PropertyNotInsurable)?;
+                // Get risk assessment
+                let assessment = self
+                    .risk_assessments
+                    .get(&property_id)
+                    .ok_or(InsuranceError::PropertyNotInsurable)?;
 
-            // Check assessment is still valid
-            if now > assessment.valid_until {
-                return Err(InsuranceError::PropertyNotInsurable);
-            }
+                // Check assessment is still valid
+                if now > assessment.valid_until {
+                    return Err(InsuranceError::PropertyNotInsurable);
+                }
 
-            // Calculate required premium
-            let calc =
-                self.calculate_premium(property_id, coverage_amount, coverage_type.clone())?;
-            if paid < calc.annual_premium {
-                return Err(InsuranceError::InsufficientPremium);
-            }
+                // Calculate required premium
+                let calc =
+                    self.calculate_premium(property_id, coverage_amount, coverage_type.clone())?;
+                if paid < calc.annual_premium {
+                    return Err(InsuranceError::InsufficientPremium);
+                }
 
-            // Platform fee
-            let fee = paid.saturating_mul(self.platform_fee_rate as u128) / 10_000;
-            let pool_share = paid.saturating_sub(fee);
+                // Platform fee
+                let fee = paid.saturating_mul(self.platform_fee_rate as u128) / 10_000;
+                let pool_share = paid.saturating_sub(fee);
 
-            // Update pool
-            pool.total_premiums_collected += pool_share;
-            pool.available_capital += pool_share;
-            pool.active_policies += 1;
-            self.pools.insert(&pool_id, &pool);
+                // Update pool
+                pool.total_premiums_collected += pool_share;
+                pool.available_capital += pool_share;
+                pool.active_policies += 1;
+                self.pools.insert(&pool_id, &pool);
 
-            // Create policy
-            let policy_id = self.policy_count + 1;
-            self.policy_count = policy_id;
+                // Create policy
+                let policy_id = self.policy_count + 1;
+                self.policy_count = policy_id;
 
-            let policy = InsurancePolicy {
-                policy_id,
-                property_id,
-                policyholder: caller,
-                coverage_type: coverage_type.clone(),
-                coverage_amount,
-                premium_amount: paid,
-                deductible: calc.deductible,
-                start_time: now,
-                end_time: now.saturating_add(duration_seconds),
-                status: PolicyStatus::Active,
-                risk_level: assessment.risk_level,
-                pool_id,
-                claims_count: 0,
-                total_claimed: 0,
-                metadata_url,
-            };
+                let policy = InsurancePolicy {
+                    policy_id,
+                    property_id,
+                    policyholder: caller,
+                    coverage_type: coverage_type.clone(),
+                    coverage_amount,
+                    premium_amount: paid,
+                    deductible: calc.deductible,
+                    start_time: now,
+                    end_time: now.saturating_add(duration_seconds),
+                    status: PolicyStatus::Active,
+                    risk_level: assessment.risk_level,
+                    pool_id,
+                    claims_count: 0,
+                    total_claimed: 0,
+                    metadata_url,
+                };
 
-            self.policies.insert(&policy_id, &policy);
+                self.policies.insert(&policy_id, &policy);
 
-            let mut ph_policies = self.policyholder_policies.get(&caller).unwrap_or_default();
-            ph_policies.push(policy_id);
-            self.policyholder_policies.insert(&caller, &ph_policies);
+                let mut ph_policies = self.policyholder_policies.get(&caller).unwrap_or_default();
+                ph_policies.push(policy_id);
+                self.policyholder_policies.insert(&caller, &ph_policies);
 
-            let mut prop_policies = self.property_policies.get(&property_id).unwrap_or_default();
-            prop_policies.push(policy_id);
-            self.property_policies.insert(&property_id, &prop_policies);
+                let mut prop_policies =
+                    self.property_policies.get(&property_id).unwrap_or_default();
+                prop_policies.push(policy_id);
+                self.property_policies.insert(&property_id, &prop_policies);
 
-            // Mint insurance token
-            self.internal_mint_token(policy_id, caller, coverage_amount)?;
+                // Mint insurance token
+                self.internal_mint_token(policy_id, caller, coverage_amount)?;
 
-            self.env().emit_event(PolicyCreated {
-                policy_id,
-                policyholder: caller,
-                property_id,
-                coverage_type,
-                coverage_amount,
-                premium_amount: paid,
-                start_time: now,
-                end_time: now.saturating_add(duration_seconds),
-            });
+                self.env().emit_event(PolicyCreated {
+                    policy_id,
+                    policyholder: caller,
+                    property_id,
+                    coverage_type,
+                    coverage_amount,
+                    premium_amount: paid,
+                    start_time: now,
+                    end_time: now.saturating_add(duration_seconds),
+                });
 
-            Ok(policy_id)
+                Ok(policy_id)
+            })
         }
 
         /// Cancel an active policy (policyholder or admin)
@@ -1076,7 +1145,7 @@ mod propchain_insurance {
             policy_id: u64,
             metric: TriggerMetric,
             comparator: TriggerComparator,
-            threshold: u128,
+            threshold: i128,
             payout_mode: PayoutMode,
         ) -> Result<u64, InsuranceError> {
             let caller = self.env().caller();
@@ -1100,7 +1169,7 @@ mod propchain_insurance {
             let trigger = ClaimTrigger {
                 trigger_id,
                 policy_id,
-                metric,
+                metric: metric.clone(),
                 comparator,
                 threshold,
                 payout_mode,
@@ -1131,10 +1200,7 @@ mod propchain_insurance {
         /// Deactivate an active trigger. Only the policyholder or admin may
         /// deactivate. Already-fired triggers cannot be re-deactivated.
         #[ink(message)]
-        pub fn deactivate_claim_trigger(
-            &mut self,
-            trigger_id: u64,
-        ) -> Result<(), InsuranceError> {
+        pub fn deactivate_claim_trigger(&mut self, trigger_id: u64) -> Result<(), InsuranceError> {
             let caller = self.env().caller();
             let mut trigger = self
                 .claim_triggers
@@ -1237,8 +1303,7 @@ mod propchain_insurance {
                 if remaining == 0 {
                     return Err(InsuranceError::ClaimExceedsCoverage);
                 }
-                let claim_amount =
-                    Self::compute_claim_amount(&trigger.payout_mode, remaining)?;
+                let claim_amount = Self::compute_claim_amount(&trigger.payout_mode, remaining)?;
                 if claim_amount == 0 {
                     return Err(InsuranceError::TriggerConditionNotMet);
                 }
@@ -1267,8 +1332,10 @@ mod propchain_insurance {
                 policy.claims_count += 1;
                 self.policies.insert(&trigger.policy_id, &policy);
 
-                let mut policy_claims =
-                    self.policy_claims.get(&trigger.policy_id).unwrap_or_default();
+                let mut policy_claims = self
+                    .policy_claims
+                    .get(&trigger.policy_id)
+                    .unwrap_or_default();
                 policy_claims.push(claim_id);
                 self.policy_claims
                     .insert(&trigger.policy_id, &policy_claims);
@@ -1647,66 +1714,73 @@ mod propchain_insurance {
             Ok(())
         }
 
-        /// Purchase an insurance token from the secondary market
+        /// Purchase an insurance token from the secondary market.
+        ///
+        /// The caller must attach native tokens equal to or exceeding the
+        /// listed price. Wrapped in a reentrancy guard.
         #[ink(message, payable)]
         pub fn purchase_token(&mut self, token_id: u64) -> Result<(), InsuranceError> {
-            let caller = self.env().caller();
-            let paid = self.env().transferred_value();
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                let paid = self.env().transferred_value();
 
-            let mut token = self
-                .insurance_tokens
-                .get(&token_id)
-                .ok_or(InsuranceError::TokenNotFound)?;
-            let price = token
-                .listed_price
-                .ok_or(InsuranceError::InvalidParameters)?;
+                let mut token = self
+                    .insurance_tokens
+                    .get(&token_id)
+                    .ok_or(InsuranceError::TokenNotFound)?;
+                let price = token
+                    .listed_price
+                    .ok_or(InsuranceError::InvalidParameters)?;
 
-            if paid < price {
-                return Err(InsuranceError::InsufficientPremium);
-            }
+                if paid < price {
+                    return Err(InsuranceError::InsufficientPremium);
+                }
 
-            let seller = token.owner;
-            let old_owner = seller;
+                let seller = token.owner;
+                let old_owner = seller;
 
-            // Transfer the policy to the buyer
-            let policy = self
-                .policies
-                .get(&token.policy_id)
-                .ok_or(InsuranceError::PolicyNotFound)?;
-            if policy.status != PolicyStatus::Active {
-                return Err(InsuranceError::PolicyInactive);
-            }
+                // Transfer the policy to the buyer
+                let policy = self
+                    .policies
+                    .get(&token.policy_id)
+                    .ok_or(InsuranceError::PolicyNotFound)?;
+                if policy.status != PolicyStatus::Active {
+                    return Err(InsuranceError::PolicyInactive);
+                }
 
-            // Update policy policyholder
-            let mut updated_policy = policy;
-            updated_policy.policyholder = caller;
-            self.policies.insert(&token.policy_id, &updated_policy);
+                // Update policy policyholder
+                let mut updated_policy = policy;
+                updated_policy.policyholder = caller;
+                self.policies.insert(&token.policy_id, &updated_policy);
 
-            // Update ownership tracking
-            let mut seller_policies = self.policyholder_policies.get(&seller).unwrap_or_default();
-            seller_policies.retain(|&p| p != token.policy_id);
-            self.policyholder_policies.insert(&seller, &seller_policies);
+                // Update ownership tracking
+                let mut seller_policies =
+                    self.policyholder_policies.get(&seller).unwrap_or_default();
+                seller_policies.retain(|&p| p != token.policy_id);
+                self.policyholder_policies.insert(&seller, &seller_policies);
 
-            let mut buyer_policies = self.policyholder_policies.get(&caller).unwrap_or_default();
-            buyer_policies.push(token.policy_id);
-            self.policyholder_policies.insert(&caller, &buyer_policies);
+                let mut buyer_policies =
+                    self.policyholder_policies.get(&caller).unwrap_or_default();
+                buyer_policies.push(token.policy_id);
+                self.policyholder_policies.insert(&caller, &buyer_policies);
 
-            // Update token
-            token.owner = caller;
-            token.listed_price = None;
-            self.insurance_tokens.insert(&token_id, &token);
+                // Update token
+                token.owner = caller;
+                token.listed_price = None;
+                self.insurance_tokens.insert(&token_id, &token);
 
-            // Remove from listings
-            self.token_listings.retain(|&t| t != token_id);
+                // Remove from listings
+                self.token_listings.retain(|&t| t != token_id);
 
-            self.env().emit_event(InsuranceTokenTransferred {
-                token_id,
-                from: old_owner,
-                to: caller,
-                price: paid,
-            });
+                self.env().emit_event(InsuranceTokenTransferred {
+                    token_id,
+                    from: old_owner,
+                    to: caller,
+                    price: paid,
+                });
 
-            Ok(())
+                Ok(())
+            })
         }
 
         // =====================================================================
@@ -1792,6 +1866,8 @@ mod propchain_insurance {
         /// submits a data point for `property_id` / `metric` that satisfies the
         /// trigger condition, the full `coverage_amount` is paid out automatically
         /// from the backing risk pool — no manual claims assessment required.
+        ///
+        /// Wrapped in a reentrancy guard.
         #[ink(message, payable)]
         pub fn create_parametric_policy(
             &mut self,
@@ -1803,83 +1879,86 @@ mod propchain_insurance {
             pool_id: u64,
             duration_seconds: u64,
         ) -> Result<u64, InsuranceError> {
-            let caller = self.env().caller();
-            let paid = self.env().transferred_value();
-            let now = self.env().block_timestamp();
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                let paid = self.env().transferred_value();
+                let now = self.env().block_timestamp();
 
-            if paid == 0 {
-                return Err(InsuranceError::InsufficientPremium);
-            }
+                if paid == 0 {
+                    return Err(InsuranceError::InsufficientPremium);
+                }
 
-            // Validate pool has enough capital
-            let mut pool = self
-                .pools
-                .get(&pool_id)
-                .ok_or(InsuranceError::PoolNotFound)?;
-            if !pool.is_active {
-                return Err(InsuranceError::PoolNotFound);
-            }
-            let max_exposure = pool
-                .available_capital
-                .saturating_mul(pool.max_coverage_ratio as u128)
-                / 10_000;
-            if coverage_amount > max_exposure {
-                return Err(InsuranceError::InsufficientPoolFunds);
-            }
+                // Validate pool has enough capital
+                let mut pool = self
+                    .pools
+                    .get(&pool_id)
+                    .ok_or(InsuranceError::PoolNotFound)?;
+                if !pool.is_active {
+                    return Err(InsuranceError::PoolNotFound);
+                }
+                let max_exposure = pool
+                    .available_capital
+                    .saturating_mul(pool.max_coverage_ratio as u128)
+                    / 10_000;
+                if coverage_amount > max_exposure {
+                    return Err(InsuranceError::InsufficientPoolFunds);
+                }
 
-            // Credit premium to pool
-            let fee = paid.saturating_mul(self.platform_fee_rate as u128) / 10_000;
-            let pool_share = paid.saturating_sub(fee);
-            pool.total_premiums_collected += pool_share;
-            pool.available_capital += pool_share;
-            pool.active_policies += 1;
-            self.pools.insert(&pool_id, &pool);
+                // Credit premium to pool
+                let fee = paid.saturating_mul(self.platform_fee_rate as u128) / 10_000;
+                let pool_share = paid.saturating_sub(fee);
+                pool.total_premiums_collected += pool_share;
+                pool.available_capital += pool_share;
+                pool.active_policies += 1;
+                self.pools.insert(&pool_id, &pool);
 
-            let policy_id = self.parametric_policy_count + 1;
-            self.parametric_policy_count = policy_id;
+                let policy_id = self.parametric_policy_count + 1;
+                self.parametric_policy_count = policy_id;
 
-            let policy = ParametricPolicy {
-                policy_id,
-                property_id,
-                policyholder: caller,
-                metric: metric.clone(),
-                trigger_threshold,
-                comparison,
-                coverage_amount,
-                premium_amount: paid,
-                pool_id,
-                start_time: now,
-                end_time: now.saturating_add(duration_seconds),
-                status: ParametricPolicyStatus::Active,
-            };
+                let policy = ParametricPolicy {
+                    policy_id,
+                    property_id,
+                    policyholder: caller,
+                    metric: metric.clone(),
+                    trigger_threshold,
+                    comparison,
+                    coverage_amount,
+                    premium_amount: paid,
+                    pool_id,
+                    start_time: now,
+                    end_time: now.saturating_add(duration_seconds),
+                    status: ParametricPolicyStatus::Active,
+                };
 
-            self.parametric_policies.insert(&policy_id, &policy);
+                self.parametric_policies.insert(&policy_id, &policy);
 
-            let mut prop_list = self
-                .property_parametric_policies
-                .get(&property_id)
-                .unwrap_or_default();
-            prop_list.push(policy_id);
-            self.property_parametric_policies
-                .insert(&property_id, &prop_list);
+                let mut prop_list = self
+                    .property_parametric_policies
+                    .get(&property_id)
+                    .unwrap_or_default();
+                prop_list.push(policy_id);
+                self.property_parametric_policies
+                    .insert(&property_id, &prop_list);
 
-            let mut holder_list = self
-                .holder_parametric_policies
-                .get(&caller)
-                .unwrap_or_default();
-            holder_list.push(policy_id);
-            self.holder_parametric_policies.insert(&caller, &holder_list);
+                let mut holder_list = self
+                    .holder_parametric_policies
+                    .get(&caller)
+                    .unwrap_or_default();
+                holder_list.push(policy_id);
+                self.holder_parametric_policies
+                    .insert(&caller, &holder_list);
 
-            self.env().emit_event(ParametricPolicyCreated {
-                policy_id,
-                policyholder: caller,
-                property_id,
-                metric,
-                trigger_threshold,
-                coverage_amount,
-            });
+                self.env().emit_event(ParametricPolicyCreated {
+                    policy_id,
+                    policyholder: caller,
+                    property_id,
+                    metric,
+                    trigger_threshold,
+                    coverage_amount,
+                });
 
-            Ok(policy_id)
+                Ok(policy_id)
+            })
         }
 
         /// Submit an oracle data point for a property metric.
@@ -2200,8 +2279,8 @@ mod propchain_insurance {
             }
 
             let block = self.env().block_number();
-            let effective_at = block
-                .saturating_add(propchain_traits::constants::KEY_ROTATION_COOLDOWN_BLOCKS);
+            let effective_at =
+                block.saturating_add(propchain_traits::constants::KEY_ROTATION_COOLDOWN_BLOCKS);
 
             self.pending_admin_rotation = Some(propchain_traits::KeyRotationRequest {
                 old_account: caller,
@@ -2287,9 +2366,7 @@ mod propchain_insurance {
 
         /// Get the pending admin rotation request, if any.
         #[ink(message)]
-        pub fn get_pending_admin_rotation(
-            &self,
-        ) -> Option<propchain_traits::KeyRotationRequest> {
+        pub fn get_pending_admin_rotation(&self) -> Option<propchain_traits::KeyRotationRequest> {
             self.pending_admin_rotation.clone()
         }
 
@@ -2479,9 +2556,11 @@ mod propchain_insurance {
                 property_value,
                 location_code: location_code.clone(),
                 construction_type: construction_type.clone(),
-                has_security_system,
-                has_fire_extinguisher,
-                has_alarm_system,
+                safety_flags: PropertyRiskFactors::encode_safety_flags(
+                    has_security_system,
+                    has_fire_extinguisher,
+                    has_alarm_system,
+                ),
                 owner_age_years,
                 years_as_owner,
                 assessed_at: now,
@@ -2625,7 +2704,12 @@ mod propchain_insurance {
             let new_premium_multiplier =
                 risk_model::calculate_premium_multiplier(new_overall_score);
 
-            // Update model
+            // Update model — also repack the safety flags in the stored factors
+            risk_model.property_factors.safety_flags = PropertyRiskFactors::encode_safety_flags(
+                has_security_system,
+                has_fire_extinguisher,
+                has_alarm_system,
+            );
             risk_model.age_risk_score = age_risk_score;
             risk_model.safety_features_score = safety_features_score;
             risk_model.overall_risk_score = new_overall_score;
@@ -2816,10 +2900,9 @@ mod propchain_insurance {
                 if fraud_score > fraud_detection::get_high_fraud_risk_threshold() {
                     stats.high_risk_claims = stats.high_risk_claims.saturating_add(1);
                 }
-                stats.average_fraud_score = (stats.average_fraud_score
-                    * (stats.total_assessments - 1) as u32
-                    + fraud_score)
-                    / stats.total_assessments as u32;
+                stats.average_fraud_score =
+                    (stats.average_fraud_score * (stats.total_assessments - 1) + fraud_score)
+                        / stats.total_assessments;
                 stats.last_update = now;
                 self.fraud_detection_stats = Some(stats);
             }
@@ -2890,11 +2973,14 @@ mod propchain_insurance {
         }
 
         /// Find a suitable pool for the given coverage type
-        fn find_pool_for_coverage(&self, coverage_type: &CoverageType) -> Result<RiskPool, InsuranceError> {
+        fn find_pool_for_coverage(
+            &self,
+            coverage_type: &CoverageType,
+        ) -> Result<RiskPool, InsuranceError> {
             // Iterate through pools to find an active one matching the coverage type
             // For now, return the first active pool or a default
             let pool_count = self.pool_count;
-            
+
             for pool_id in 1..=pool_count {
                 if let Some(pool) = self.pools.get(&pool_id) {
                     if pool.is_active && pool.coverage_type == *coverage_type {
@@ -2916,10 +3002,13 @@ mod propchain_insurance {
         }
 
         /// Get actuarial model for coverage type
-        fn get_actuarial_model_for_coverage(&self, coverage_type: &CoverageType) -> Option<ActuarialModel> {
+        fn get_actuarial_model_for_coverage(
+            &self,
+            coverage_type: &CoverageType,
+        ) -> Option<ActuarialModel> {
             // Search through models to find one matching the coverage type
             let model_count = self.model_count;
-            
+
             for model_id in 1..=model_count {
                 if let Some(model) = self.actuarial_models.get(&model_id) {
                     if model.coverage_type == *coverage_type {
@@ -2927,7 +3016,7 @@ mod propchain_insurance {
                     }
                 }
             }
-            
+
             None
         }
 
@@ -2985,7 +3074,9 @@ mod propchain_insurance {
                 self.circuit_breaker_active = true;
                 let now = self.env().block_timestamp();
                 // Determine pool_id for the event
-                let pool_id = self.policies.get(&policy_id)
+                let pool_id = self
+                    .policies
+                    .get(&policy_id)
                     .map(|p| p.pool_id)
                     .unwrap_or(0);
                 self.env().emit_event(CircuitBreakerTripped {
@@ -3091,11 +3182,11 @@ mod propchain_insurance {
         fn evaluate_condition(
             comparator: &TriggerComparator,
             observed: u128,
-            threshold: u128,
+            threshold: i128,
         ) -> bool {
             match comparator {
-                TriggerComparator::GreaterOrEqual => observed >= threshold,
-                TriggerComparator::LessOrEqual => observed <= threshold,
+                TriggerComparator::GreaterOrEqual => (observed as i128) >= threshold,
+                TriggerComparator::LessOrEqual => (observed as i128) <= threshold,
             }
         }
 
@@ -3218,6 +3309,23 @@ mod propchain_insurance {
             }
             Ok(())
         }
+
+        /// Return the current health status of this contract.
+        #[ink(message)]
+        pub fn health(&self) -> propchain_traits::monitoring::HealthReport {
+            let total_operations = self.policy_count.saturating_add(self.claim_count);
+            let error_rate_bips = 0u32; // Insurance contract tracks claims, not errors
+
+            propchain_traits::monitoring::HealthReport {
+                contract_name: String::from("insurance"),
+                status: propchain_traits::monitoring::HealthStatus::Healthy,
+                reported_at: self.env().block_timestamp(),
+                total_operations,
+                error_count: 0,
+                error_rate_bips,
+                is_accepting_calls: true,
+            }
+        }
     }
 
     impl Default for PropertyInsurance {
@@ -3232,6 +3340,7 @@ pub use crate::propchain_insurance::{InsuranceError, PropertyInsurance};
 #[cfg(test)]
 mod tests;
 
-// Unit tests extracted to tests.rs (Issue #101)
-#[path = "tests.rs"]
-mod insurance_tests_module;
+#[cfg(test)]
+mod coverage_tests;
+
+pub mod submodules;

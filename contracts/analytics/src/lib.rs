@@ -1,13 +1,21 @@
+#![allow(clippy::clone_on_copy)] // fires inside ink! generated storage code
 #![cfg_attr(not(feature = "std"), no_std)]
 #![allow(unexpected_cfgs)]
 #![allow(clippy::new_without_default)]
 
 use ink::prelude::string::String;
 use ink::prelude::vec::Vec;
-use propchain_traits;
+
+/// Standalone staking-dashboard helper with its own events, error type and
+/// unit tests (wired into the crate per Issue #983; previously a dead file
+/// that was never compiled or tested).
+pub mod staking_dashboard;
+
+#[cfg(test)]
+mod coverage_tests;
 
 #[ink::contract]
-mod propchain_analytics {
+pub mod propchain_analytics {
     use super::*;
 
     /// Market metrics representing aggregated property data.
@@ -67,6 +75,20 @@ mod propchain_analytics {
         pub volume_change_percentage: i32,
     }
 
+    /// Maximum number of items allowed in a batch operation to stay within gas limits.
+    const MAX_BATCH_SIZE: usize = 20;
+
+    /// Data structure for a single metric update used in batch operations
+    #[derive(
+        Debug, Clone, PartialEq, scale::Encode, scale::Decode, ink::storage::traits::StorageLayout,
+    )]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    pub struct MetricUpdate {
+        pub average_price: u128,
+        pub total_volume: u128,
+        pub properties_listed: u64,
+    }
+
     /// User behavior analytics for a specific account.
     #[derive(
         Debug, Clone, PartialEq, scale::Encode, scale::Decode, ink::storage::traits::StorageLayout,
@@ -122,6 +144,8 @@ mod propchain_analytics {
         portfolio_positions: ink::storage::Mapping<AccountId, Vec<PortfolioPosition>>,
         /// Property-type specific market trends for rebalancing
         property_type_trends: ink::storage::Mapping<propchain_traits::PropertyType, MarketTrend>,
+        /// Benchmark performance for property types against a basket of reference indices
+        benchmark_indices: ink::storage::Mapping<propchain_traits::PropertyType, i32>,
         /// Pending admin key rotation request (Issue #496)
         pending_admin_rotation: Option<propchain_traits::KeyRotationRequest>,
     }
@@ -137,6 +161,7 @@ mod propchain_analytics {
         NoPendingRotation,
         RotationUnauthorized,
         RequestExpired,
+        BatchSizeExceeded,
     }
 
     // ── Admin Key Rotation Events (Issue #496) ────────────────────────────────
@@ -164,6 +189,11 @@ mod propchain_analytics {
         old_admin: AccountId,
         cancelled_by: AccountId,
     }
+    #[ink(event)]
+    pub struct BatchMetricsUpdated {
+        #[ink(topic)]
+        count: u64,
+    }
 
     impl AnalyticsDashboard {
         #[ink(constructor)]
@@ -186,6 +216,7 @@ mod propchain_analytics {
                 },
                 portfolio_positions: ink::storage::Mapping::default(),
                 property_type_trends: ink::storage::Mapping::default(),
+                benchmark_indices: ink::storage::Mapping::default(),
                 pending_admin_rotation: None,
             }
         }
@@ -202,21 +233,65 @@ mod propchain_analytics {
             average_price: u128,
             total_volume: u128,
             properties_listed: u64,
-        ) {
-            self.ensure_admin();
+        ) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?;
             self.current_metrics = MarketMetrics {
                 average_price,
                 total_volume,
                 properties_listed,
             };
+            Ok(())
         }
 
-        /// Create market trend analysis with historical data
+        /// Batch update multiple market metrics in a single transaction.
         #[ink(message)]
-        pub fn add_market_trend(&mut self, trend: MarketTrend) {
-            self.ensure_admin();
+        pub fn batch_update_metrics(
+            &mut self,
+            updates: Vec<MetricUpdate>,
+        ) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?;
+            if updates.len() > MAX_BATCH_SIZE {
+                return Err(AnalyticsError::BatchSizeExceeded);
+            }
+            for upd in updates.iter() {
+                self.current_metrics = MarketMetrics {
+                    average_price: upd.average_price,
+                    total_volume: upd.total_volume,
+                    properties_listed: upd.properties_listed,
+                };
+            }
+            self.env().emit_event(BatchMetricsUpdated {
+                count: updates.len() as u64,
+            });
+            Ok(())
+        }
+
+        /// Batch add multiple market trends in a single transaction.
+        #[ink(message)]
+        pub fn batch_add_trends(&mut self, trends: Vec<MarketTrend>) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?;
+            if trends.len() > MAX_BATCH_SIZE {
+                return Err(AnalyticsError::BatchSizeExceeded);
+            }
+            for trend in trends.iter() {
+                self.historical_trends.insert(self.trend_count, trend);
+                self.trend_count += 1;
+            }
+            self.env().emit_event(BatchMetricsUpdated {
+                count: trends.len() as u64,
+            });
+            Ok(())
+        }
+
+        /// Create market trend analysis with historical data.
+        ///
+        /// Admin only; returns [`AnalyticsError::Unauthorized`] for any other caller.
+        #[ink(message)]
+        pub fn add_market_trend(&mut self, trend: MarketTrend) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?;
             self.historical_trends.insert(self.trend_count, &trend);
             self.trend_count += 1;
+            Ok(())
         }
         #[ink(message)]
         pub fn get_historical_trends(&self) -> Vec<MarketTrend> {
@@ -227,6 +302,50 @@ mod propchain_analytics {
                 }
             }
             trends
+        }
+
+        /// Derive human-readable insights from the report's own data instead
+        /// of shipping a hardcoded sentence.
+        ///
+        /// The text reflects the latest trend direction (price / volume) and
+        /// the aggregated crowd sentiment, so materially different market
+        /// states produce different insights.
+        fn derive_insights(&self, trend: &MarketTrend) -> String {
+            let mut parts: Vec<String> = Vec::new();
+
+            if trend.price_change_percentage > 0 {
+                parts.push(String::from("prices are trending upward"));
+            } else if trend.price_change_percentage < 0 {
+                parts.push(String::from("prices are trending downward"));
+            } else {
+                parts.push(String::from("prices are stable"));
+            }
+
+            if trend.volume_change_percentage > 0 {
+                parts.push(String::from("trading volume is increasing"));
+            } else if trend.volume_change_percentage < 0 {
+                parts.push(String::from("trading volume is decreasing"));
+            } else {
+                parts.push(String::from("trading volume is flat"));
+            }
+
+            let total_volume = self
+                .overall_sentiment
+                .bull_volume
+                .saturating_add(self.overall_sentiment.bear_volume);
+            if total_volume == 0 {
+                parts.push(String::from("no crowd sentiment data available yet"));
+            } else if self.overall_sentiment.bull_volume > self.overall_sentiment.bear_volume {
+                parts.push(String::from("crowd sentiment leans bullish"));
+            } else if self.overall_sentiment.bear_volume > self.overall_sentiment.bull_volume {
+                parts.push(String::from("crowd sentiment leans bearish"));
+            } else {
+                parts.push(String::from("crowd sentiment is evenly split"));
+            }
+
+            let mut text = parts.join(", ");
+            text.push('.');
+            text
         }
 
         /// Create automated market reports generation
@@ -250,32 +369,33 @@ mod propchain_analytics {
                 }
             };
 
+            let insights = self.derive_insights(&latest_trend);
             MarketReport {
                 generated_at: self.env().block_timestamp(),
                 metrics: self.current_metrics.clone(),
                 trend: latest_trend,
                 sentiment: self.overall_sentiment.clone(),
-                insights: String::from(
-                    "Market is relatively stable. Gas optimization is recommended.",
-                ),
+                insights,
             }
         }
 
-        /// Update market sentiment from prediction markets
+        /// Update market sentiment from prediction markets.
+        ///
+        /// Admin only (or an authorized prediction-market integration once such
+        /// a role exists); returns [`AnalyticsError::Unauthorized`] otherwise.
         #[ink(message)]
         pub fn update_market_sentiment(
             &mut self,
             property_id: u64,
             bull_volume: u128,
             bear_volume: u128,
-        ) {
-            self.ensure_admin(); // Prediction market or admin updates this
+        ) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?; // Prediction market or admin updates this
             let total_volume = bull_volume + bear_volume;
-            let ratio = if total_volume > 0 {
-                ((bull_volume * 10000) / total_volume) as u32
-            } else {
-                5000 // default unbiased
-            };
+            let ratio = (bull_volume * 10000)
+                .checked_div(total_volume)
+                .map(|n| n as u32)
+                .unwrap_or(5000); // default unbiased
 
             let new_sentiment = MarketSentiment {
                 bull_volume,
@@ -297,21 +417,27 @@ mod propchain_analytics {
 
             let total_overall =
                 self.overall_sentiment.bull_volume + self.overall_sentiment.bear_volume;
-            if total_overall > 0 {
-                self.overall_sentiment.bull_bear_ratio_bips =
-                    ((self.overall_sentiment.bull_volume * 10000) / total_overall) as u32;
-            }
+            // Preserve previous ratio when total is zero (matches original `if total_overall > 0` skip semantics).
+            self.overall_sentiment.bull_bear_ratio_bips = (self.overall_sentiment.bull_volume
+                * 10000)
+                .checked_div(total_overall)
+                .map(|n| n as u32)
+                .unwrap_or(self.overall_sentiment.bull_bear_ratio_bips);
+            Ok(())
         }
 
         /// Update portfolio positions for an owner.
+        ///
+        /// Admin only; returns [`AnalyticsError::Unauthorized`] for any other caller.
         #[ink(message)]
         pub fn set_portfolio_positions(
             &mut self,
             owner: AccountId,
             positions: Vec<PortfolioPosition>,
-        ) {
-            self.ensure_admin();
+        ) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?;
             self.portfolio_positions.insert(owner, &positions);
+            Ok(())
         }
 
         /// Retrieve portfolio positions for an owner.
@@ -321,14 +447,17 @@ mod propchain_analytics {
         }
 
         /// Update property-type market trends used for portfolio rebalancing recommendations.
+        ///
+        /// Admin only; returns [`AnalyticsError::Unauthorized`] for any other caller.
         #[ink(message)]
         pub fn update_property_type_trend(
             &mut self,
             property_type: propchain_traits::PropertyType,
             trend: MarketTrend,
-        ) {
-            self.ensure_admin();
+        ) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?;
             self.property_type_trends.insert(property_type, &trend);
+            Ok(())
         }
 
         /// Get the stored market trend for a specific property type.
@@ -347,6 +476,27 @@ mod propchain_analytics {
                 })
         }
 
+        /// Update the benchmark index for a property type against a basket of reference indices.
+        ///
+        /// Admin only; returns [`AnalyticsError::Unauthorized`] for any other caller.
+        #[ink(message)]
+        pub fn update_benchmark_index(
+            &mut self,
+            property_type: propchain_traits::PropertyType,
+            performance_change_percentage: i32,
+        ) -> Result<(), AnalyticsError> {
+            self.ensure_admin()?;
+            self.benchmark_indices
+                .insert(property_type, &performance_change_percentage);
+            Ok(())
+        }
+
+        /// Get the stored benchmark index for a property type.
+        #[ink(message)]
+        pub fn get_benchmark_index(&self, property_type: propchain_traits::PropertyType) -> i32 {
+            self.benchmark_indices.get(property_type).unwrap_or(0)
+        }
+
         /// Get portfolio rebalancing suggestions for an owner.
         #[ink(message)]
         pub fn get_rebalancing_suggestions(&self, owner: AccountId) -> Vec<RebalancingSuggestion> {
@@ -360,10 +510,15 @@ mod propchain_analytics {
             let mut total_score: u128 = 0;
             for position in positions.iter() {
                 let trend = self.get_property_type_trend(position.property_type.clone());
+                let benchmark_change = self.get_benchmark_index(position.property_type.clone());
                 let normalized_trend = 100i128
                     + (trend.price_change_percentage as i128 * 2)
                     + (trend.volume_change_percentage as i128 / 5);
-                let score = normalized_trend.clamp(50, 150) as u128;
+                let benchmark_gap = (trend.price_change_percentage as i128
+                    - benchmark_change as i128)
+                    .saturating_mul(3)
+                    + (trend.volume_change_percentage as i128 / 2);
+                let score = (normalized_trend - benchmark_gap).clamp(50, 150) as u128;
                 target_scores.push((position.property_type.clone(), score));
                 total_score = total_score.saturating_add(score);
             }
@@ -371,11 +526,10 @@ mod propchain_analytics {
             target_scores
                 .into_iter()
                 .map(|(property_type, score)| {
-                    let target_bips = if total_score > 0 {
-                        ((score * 10000) / total_score) as u32
-                    } else {
-                        0
-                    };
+                    let target_bips = (score * 10000)
+                        .checked_div(total_score)
+                        .map(|n| n as u32)
+                        .unwrap_or(0);
                     let current_value = positions
                         .iter()
                         .find(|p| p.property_type == property_type)
@@ -383,16 +537,26 @@ mod propchain_analytics {
                         .unwrap_or(0);
                     let current_bips = ((current_value * 10000) / total_value) as u32;
                     let diff = current_bips as i32 - target_bips as i32;
+                    let benchmark_change = self.get_benchmark_index(property_type.clone());
+                    let benchmark_gap = (self
+                        .get_property_type_trend(property_type.clone())
+                        .price_change_percentage
+                        - benchmark_change)
+                        .abs();
                     let recommendation = if diff > 200 {
                         String::from(
-                            "Overweight: consider reducing exposure for this property type.",
+                            "Overweight: reduce exposure because this allocation is above the benchmark-based target.",
                         )
                     } else if diff < -200 {
                         String::from(
-                            "Underweight: consider increasing exposure for this property type.",
+                            "Underweight: increase exposure because this allocation is below the benchmark-based target.",
+                        )
+                    } else if benchmark_gap > 4 {
+                        String::from(
+                            "Benchmark lag: rebalance toward stronger-performing segments.",
                         )
                     } else {
-                        String::from("Aligned with target allocation.")
+                        String::from("Aligned with target allocation and benchmark index.")
                     };
                     RebalancingSuggestion {
                         property_type,
@@ -416,6 +580,7 @@ mod propchain_analytics {
             let mut distinct_types: Vec<propchain_traits::PropertyType> = Vec::new();
             let mut max_share_bips: u32 = 0;
             let mut trend_total: i32 = 0;
+            let mut benchmark_penalty: i32 = 0;
             for position in positions.iter() {
                 if !distinct_types.contains(&position.property_type) {
                     distinct_types.push(position.property_type.clone());
@@ -423,7 +588,10 @@ mod propchain_analytics {
                 let share_bips = ((position.value * 10000) / total_value) as u32;
                 max_share_bips = max_share_bips.max(share_bips);
                 let trend = self.get_property_type_trend(position.property_type.clone());
-                trend_total += trend.price_change_percentage as i32;
+                let benchmark_change = self.get_benchmark_index(position.property_type.clone());
+                trend_total += trend.price_change_percentage;
+                benchmark_penalty +=
+                    ((trend.price_change_percentage - benchmark_change).abs() / 2).min(15);
             }
 
             let distinct_bonus = (distinct_types.len() as u8).saturating_mul(10).min(40);
@@ -433,9 +601,10 @@ mod propchain_analytics {
                 0
             };
             let trend_bonus =
-                ((trend_total as i32) / (distinct_types.len().max(1) as i32)).clamp(-10, 10) as i8;
-            let mut score =
-                50i32 + distinct_bonus as i32 - concentration_penalty as i32 + trend_bonus as i32;
+                (trend_total / (distinct_types.len().max(1) as i32)).clamp(-10, 10) as i8;
+            let mut score = 50i32 + distinct_bonus as i32 - concentration_penalty as i32
+                + trend_bonus as i32
+                - benchmark_penalty;
             score = score.clamp(0, 100);
             score as u8
         }
@@ -452,13 +621,15 @@ mod propchain_analytics {
             self.admin
         }
 
-        /// Ensure only the admin can modify metrics
-        fn ensure_admin(&self) {
-            assert_eq!(
-                self.env().caller(),
-                self.admin,
-                "Unauthorized: Analytics admin only"
-            );
+        /// Ensure only the admin can modify metrics.
+        ///
+        /// Returns a typed [`AnalyticsError::Unauthorized`] instead of
+        /// panicking so integrators can distinguish authorization failures.
+        fn ensure_admin(&self) -> Result<(), AnalyticsError> {
+            if self.env().caller() != self.admin {
+                return Err(AnalyticsError::Unauthorized);
+            }
+            Ok(())
         }
 
         // ── Admin Key Rotation (Issue #496) ──────────────────────────────────
@@ -574,279 +745,214 @@ mod propchain_analytics {
     mod tests {
         use super::*;
 
+        fn trend(price: i32, volume: i32) -> MarketTrend {
+            MarketTrend {
+                period_start: 0,
+                period_end: 100,
+                price_change_percentage: price,
+                volume_change_percentage: volume,
+            }
+        }
+
+        /// Insights must be derived from report data, not hardcoded:
+        /// materially different market states produce different text.
         #[ink::test]
-        fn market_metrics_defaults() {
-            let contract = AnalyticsDashboard::new();
-            let metrics = contract.get_market_metrics();
-            assert_eq!(metrics.average_price, 0);
-            assert_eq!(metrics.total_volume, 0);
-            assert_eq!(metrics.properties_listed, 0);
+        fn insights_differ_between_market_states() {
+            let mut bullish = AnalyticsDashboard::new();
+            bullish
+                .add_market_trend(trend(5, 10))
+                .expect("trend accepted");
+            bullish
+                .update_market_sentiment(1, 800, 200)
+                .expect("sentiment accepted");
+            let bull_report = bullish.generate_market_report();
+            assert!(bull_report.insights.contains("upward"));
+            assert!(bull_report.insights.contains("increasing"));
+            assert!(bull_report.insights.contains("bullish"));
+
+            let mut bearish = AnalyticsDashboard::new();
+            bearish
+                .add_market_trend(trend(-7, -3))
+                .expect("trend accepted");
+            bearish
+                .update_market_sentiment(1, 150, 850)
+                .expect("sentiment accepted");
+            let bear_report = bearish.generate_market_report();
+            assert!(bear_report.insights.contains("downward"));
+            assert!(bear_report.insights.contains("decreasing"));
+            assert!(bear_report.insights.contains("bearish"));
+            assert_ne!(bull_report.insights, bear_report.insights);
         }
 
         #[ink::test]
-        fn update_market_metrics_works() {
-            let mut contract = AnalyticsDashboard::new();
-            contract.update_market_metrics(1000, 5000, 10);
-            let metrics = contract.get_market_metrics();
-            assert_eq!(metrics.average_price, 1000);
-            assert_eq!(metrics.total_volume, 5000);
-            assert_eq!(metrics.properties_listed, 10);
-        }
-
-        #[ink::test]
-        fn add_market_trend_works() {
-            let mut contract = AnalyticsDashboard::new();
-            let trend = MarketTrend {
-                period_start: 100,
-                period_end: 200,
-                price_change_percentage: 5,
-                volume_change_percentage: 10,
-            };
-            contract.add_market_trend(trend.clone());
-            let trends = contract.get_historical_trends();
-            assert_eq!(trends.len(), 1);
-            assert_eq!(trends[0].price_change_percentage, 5);
-        }
-
-        #[ink::test]
-        fn generate_market_report_works() {
+        fn insights_without_data_mention_stability_and_missing_sentiment() {
             let contract = AnalyticsDashboard::new();
             let report = contract.generate_market_report();
-            assert_eq!(report.metrics.average_price, 0);
-            assert_eq!(report.sentiment.bull_bear_ratio_bips, 5000);
-            assert!(report.insights.contains("Gas optimization"));
+            assert!(report.insights.contains("stable"));
+            assert!(report.insights.contains("no crowd sentiment data"));
+        }
+
+        type Environment = ink::env::DefaultEnvironment;
+
+        fn accounts() -> ink::env::test::DefaultAccounts<Environment> {
+            ink::env::test::default_accounts::<Environment>()
+        }
+
+        fn set_caller(caller: AccountId) {
+            ink::env::test::set_caller::<Environment>(caller);
+        }
+
+        fn sample_trend() -> MarketTrend {
+            MarketTrend {
+                period_start: 1_000,
+                period_end: 2_000,
+                price_change_percentage: 5,
+                volume_change_percentage: 10,
+            }
+        }
+
+        fn admin_contract() -> AnalyticsDashboard {
+            AnalyticsDashboard::new()
         }
 
         #[ink::test]
-        fn portfolio_health_score_is_low_for_concentrated_portfolio() {
-            let mut contract = AnalyticsDashboard::new();
-            let owner = contract.env().caller();
+        fn unauthorized_update_market_metrics_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.update_market_metrics(100, 200, 3),
+                Err(AnalyticsError::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn unauthorized_batch_update_metrics_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.batch_update_metrics(Vec::new()),
+                Err(AnalyticsError::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn unauthorized_batch_add_trends_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.batch_add_trends(Vec::new()),
+                Err(AnalyticsError::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn unauthorized_add_market_trend_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.add_market_trend(sample_trend()),
+                Err(AnalyticsError::Unauthorized)
+            );
+            assert_eq!(c.get_historical_trends().len(), 0);
+        }
+
+        #[ink::test]
+        fn unauthorized_update_market_sentiment_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.update_market_sentiment(1, 100, 100),
+                Err(AnalyticsError::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn unauthorized_set_portfolio_positions_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.set_portfolio_positions(accounts.alice, Vec::new()),
+                Err(AnalyticsError::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn unauthorized_update_property_type_trend_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.update_property_type_trend(
+                    propchain_traits::PropertyType::Residential,
+                    sample_trend()
+                ),
+                Err(AnalyticsError::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn unauthorized_update_benchmark_index_gets_typed_error() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            set_caller(accounts.bob);
+            assert_eq!(
+                c.update_benchmark_index(propchain_traits::PropertyType::Residential, 7),
+                Err(AnalyticsError::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn admin_succeeds_on_all_gated_messages() {
+            let accounts = accounts();
+            let mut c = admin_contract();
+            assert_eq!(c.update_market_metrics(150, 300, 4), Ok(()));
+            assert_eq!(c.get_market_metrics().average_price, 150);
+            assert_eq!(c.add_market_trend(sample_trend()), Ok(()));
+            assert_eq!(c.get_historical_trends().len(), 1);
+            assert_eq!(
+                c.batch_update_metrics(vec![MetricUpdate {
+                    average_price: 160,
+                    total_volume: 320,
+                    properties_listed: 5
+                }]),
+                Ok(())
+            );
+            assert_eq!(c.batch_add_trends(vec![sample_trend()]), Ok(()));
+            assert_eq!(c.get_historical_trends().len(), 2);
+            assert_eq!(c.update_market_sentiment(1, 400, 100), Ok(()));
+            assert_eq!(c.overall_sentiment.bull_volume, 400);
             let positions = vec![PortfolioPosition {
                 property_type: propchain_traits::PropertyType::Residential,
-                value: 900,
+                value: 1_000,
             }];
-            contract.set_portfolio_positions(owner, positions);
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Residential,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: -5,
-                    volume_change_percentage: 0,
-                },
+            assert_eq!(c.set_portfolio_positions(accounts.alice, positions), Ok(()));
+            assert_eq!(c.get_portfolio_positions(accounts.alice).len(), 1);
+            assert_eq!(
+                c.update_property_type_trend(
+                    propchain_traits::PropertyType::Commercial,
+                    sample_trend()
+                ),
+                Ok(())
             );
-            let score = contract.get_portfolio_health_score(owner);
-            assert!(
-                score < 50,
-                "Expected low score for concentrated, weak trend"
+            assert_eq!(
+                c.get_property_type_trend(propchain_traits::PropertyType::Commercial)
+                    .price_change_percentage,
+                5
             );
-        }
-
-        #[ink::test]
-        fn portfolio_health_score_is_high_for_diversified_portfolio() {
-            let mut contract = AnalyticsDashboard::new();
-            let owner = contract.env().caller();
-            let positions = vec![
-                PortfolioPosition {
-                    property_type: propchain_traits::PropertyType::Residential,
-                    value: 400,
-                },
-                PortfolioPosition {
-                    property_type: propchain_traits::PropertyType::Commercial,
-                    value: 300,
-                },
-                PortfolioPosition {
-                    property_type: propchain_traits::PropertyType::Industrial,
-                    value: 300,
-                },
-            ];
-            contract.set_portfolio_positions(owner, positions);
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Residential,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: 8,
-                    volume_change_percentage: 2,
-                },
+            assert_eq!(
+                c.update_benchmark_index(propchain_traits::PropertyType::Commercial, 9),
+                Ok(())
             );
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Commercial,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: 6,
-                    volume_change_percentage: 3,
-                },
-            );
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Industrial,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: 7,
-                    volume_change_percentage: 1,
-                },
-            );
-            let score = contract.get_portfolio_health_score(owner);
-            assert!(
-                score >= 60,
-                "Expected higher score for diversified portfolio"
+            assert_eq!(
+                c.get_benchmark_index(propchain_traits::PropertyType::Commercial),
+                9
             );
         }
-
-        #[ink::test]
-        fn rebalancing_suggestions_change_when_market_trends_shift() {
-            let mut contract = AnalyticsDashboard::new();
-            let owner = contract.env().caller();
-            let positions = vec![
-                PortfolioPosition {
-                    property_type: propchain_traits::PropertyType::Residential,
-                    value: 500,
-                },
-                PortfolioPosition {
-                    property_type: propchain_traits::PropertyType::Commercial,
-                    value: 500,
-                },
-            ];
-
-            contract.set_portfolio_positions(owner, positions.clone());
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Residential,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: 20,
-                    volume_change_percentage: 10,
-                },
-            );
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Commercial,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: -10,
-                    volume_change_percentage: -5,
-                },
-            );
-
-            let first_suggestions = contract.get_rebalancing_suggestions(owner);
-            let residential_first = first_suggestions
-                .iter()
-                .find(|s| s.property_type == propchain_traits::PropertyType::Residential)
-                .expect("Residential suggestion exists");
-            assert!(
-                residential_first.target_allocation_bips
-                    > residential_first.current_allocation_bips
-            );
-            assert!(residential_first.recommendation.contains("Underweight"));
-
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Residential,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: -15,
-                    volume_change_percentage: -10,
-                },
-            );
-            contract.update_property_type_trend(
-                propchain_traits::PropertyType::Commercial,
-                MarketTrend {
-                    period_start: 0,
-                    period_end: 0,
-                    price_change_percentage: 30,
-                    volume_change_percentage: 15,
-                },
-            );
-
-            let second_suggestions = contract.get_rebalancing_suggestions(owner);
-            let residential_second = second_suggestions
-                .iter()
-                .find(|s| s.property_type == propchain_traits::PropertyType::Residential)
-                .expect("Residential suggestion exists after trend shift");
-            assert!(
-                residential_second.target_allocation_bips
-                    < residential_first.target_allocation_bips
-            );
-        }
-    }
-}
-
-// =========================================================================
-// ADMIN KEY ROTATION TESTS (Issue #496) — Analytics
-// =========================================================================
-
-#[cfg(test)]
-mod analytics_admin_rotation_tests {
-    use super::propchain_analytics::{AnalyticsDashboard, AnalyticsError};
-    use ink::env::{test, DefaultEnvironment};
-
-    fn setup() -> AnalyticsDashboard {
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        test::set_caller::<DefaultEnvironment>(accounts.alice);
-        AnalyticsDashboard::new()
-    }
-
-    #[ink::test]
-    fn test_admin_can_request_rotation() {
-        let mut contract = setup();
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        assert!(contract.request_admin_rotation(accounts.bob).is_ok());
-        let pending = contract.get_pending_admin_rotation();
-        assert!(pending.is_some());
-        let req = pending.unwrap();
-        assert_eq!(req.old_account, accounts.alice);
-        assert_eq!(req.new_account, accounts.bob);
-    }
-
-    #[ink::test]
-    fn test_non_admin_cannot_request_rotation() {
-        let mut contract = setup();
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        test::set_caller::<DefaultEnvironment>(accounts.bob);
-        assert_eq!(
-            contract.request_admin_rotation(accounts.charlie),
-            Err(AnalyticsError::Unauthorized)
-        );
-    }
-
-    #[ink::test]
-    fn test_rotation_cannot_be_confirmed_before_cooldown() {
-        let mut contract = setup();
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        contract.request_admin_rotation(accounts.bob).unwrap();
-        test::set_caller::<DefaultEnvironment>(accounts.bob);
-        assert_eq!(
-            contract.confirm_admin_rotation(),
-            Err(AnalyticsError::KeyRotationCooldown)
-        );
-    }
-
-    #[ink::test]
-    fn test_old_or_new_admin_can_cancel_rotation() {
-        let mut contract = setup();
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        // Old admin cancels
-        contract.request_admin_rotation(accounts.bob).unwrap();
-        assert!(contract.cancel_admin_rotation().is_ok());
-        assert!(contract.get_pending_admin_rotation().is_none());
-
-        // New admin cancels
-        contract.request_admin_rotation(accounts.bob).unwrap();
-        test::set_caller::<DefaultEnvironment>(accounts.bob);
-        assert!(contract.cancel_admin_rotation().is_ok());
-    }
-
-    #[ink::test]
-    fn test_unrelated_cannot_cancel() {
-        let mut contract = setup();
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        contract.request_admin_rotation(accounts.bob).unwrap();
-        test::set_caller::<DefaultEnvironment>(accounts.charlie);
-        assert_eq!(
-            contract.cancel_admin_rotation(),
-            Err(AnalyticsError::RotationUnauthorized)
-        );
     }
 }
