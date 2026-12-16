@@ -268,3 +268,115 @@ impl AuditTrail {
         output
     }
 }
+
+#[cfg(test)]
+mod audit_strengthened_tests {
+    use super::*;
+
+    fn acct(n: u8) -> AccountId {
+        AccountId::from([n; 32])
+    }
+
+    fn log(t: &mut AuditTrail, actor: AccountId, ev: SecurityEventType, res: u64) -> u64 {
+        t.log_event(actor, ev, SecuritySeverity::Medium, res, 0, 1, 1_000)
+    }
+
+    #[ink::test]
+    fn new_trail_is_empty_with_genesis_hash() {
+        let t = AuditTrail::new();
+        assert_eq!(t.record_count(), 0);
+        assert_eq!(t.latest_hash(), [0u8; 32]);
+        assert!(t.get_record(0).is_none());
+        assert!(t.get_record(1).is_none());
+    }
+
+    #[ink::test]
+    fn log_event_assigns_sequential_ids_and_stores_fields() {
+        let mut t = AuditTrail::new();
+        let id1 = t.log_event(acct(1), SecurityEventType::RoleGranted, SecuritySeverity::Critical, 7, 3, 10, 500);
+        let id2 = log(&mut t, acct(2), SecurityEventType::EscrowCreated, 8);
+        assert_eq!((id1, id2), (1, 2));
+        assert_eq!(t.record_count(), 2);
+        let r = t.get_record(1).unwrap();
+        assert_eq!(r.id, 1);
+        assert_eq!(r.actor, acct(1));
+        assert_eq!(r.resource_id, 7);
+        assert_eq!(r.extra_data, 3);
+        assert_eq!(r.block_number, 10);
+        assert_eq!(r.timestamp, 500);
+        assert_eq!(t.latest_hash(), t.get_record(2).unwrap().record_hash);
+        assert!(t.get_record(3).is_none());
+    }
+
+    #[ink::test]
+    fn each_record_changes_the_chain_head() {
+        let mut t = AuditTrail::new();
+        log(&mut t, acct(1), SecurityEventType::AdminChanged, 1);
+        let h1 = t.latest_hash();
+        assert_ne!(h1, [0u8; 32]);
+        // Identical content still yields a different hash because it is chained.
+        log(&mut t, acct(1), SecurityEventType::AdminChanged, 1);
+        assert_ne!(t.latest_hash(), h1);
+    }
+
+    #[ink::test]
+    fn verify_integrity_accepts_intact_ranges() {
+        let mut t = AuditTrail::new();
+        for i in 0..5u64 {
+            log(&mut t, acct(1), SecurityEventType::PropertyTransferred, i);
+        }
+        assert!(t.verify_integrity(1, 5));
+        assert!(t.verify_integrity(2, 4));
+        assert!(t.verify_integrity(3, 3));
+    }
+
+    #[ink::test]
+    fn verify_integrity_rejects_invalid_ranges() {
+        let mut t = AuditTrail::new();
+        assert!(!t.verify_integrity(1, 1));
+        for i in 0..3u64 {
+            log(&mut t, acct(1), SecurityEventType::EscrowReleased, i);
+        }
+        assert!(!t.verify_integrity(0, 2));
+        assert!(!t.verify_integrity(3, 2));
+        assert!(!t.verify_integrity(1, 4));
+    }
+
+    #[ink::test]
+    fn actor_index_is_per_actor_and_paginated() {
+        let mut t = AuditTrail::new();
+        log(&mut t, acct(1), SecurityEventType::RoleGranted, 1); // 1
+        log(&mut t, acct(2), SecurityEventType::RoleGranted, 2); // 2
+        log(&mut t, acct(1), SecurityEventType::RoleRevoked, 3); // 3
+        log(&mut t, acct(1), SecurityEventType::AdminChanged, 4); // 4
+        assert_eq!(t.get_actor_records(acct(1), 0, 10), vec![1, 3, 4]);
+        assert_eq!(t.get_actor_records(acct(2), 0, 10), vec![2]);
+        assert_eq!(t.get_actor_records(acct(1), 1, 1), vec![3]);
+        assert_eq!(t.get_actor_records(acct(1), 3, 10), Vec::<u64>::new());
+        assert_eq!(t.get_actor_records(acct(1), 0, 0), Vec::<u64>::new());
+        assert_eq!(t.get_actor_records(acct(9), 0, 10), Vec::<u64>::new());
+    }
+
+    #[ink::test]
+    fn type_index_groups_records_by_event_type() {
+        let mut t = AuditTrail::new();
+        log(&mut t, acct(1), SecurityEventType::ContractPaused, 1); // 1
+        log(&mut t, acct(2), SecurityEventType::ContractResumed, 2); // 2
+        log(&mut t, acct(3), SecurityEventType::ContractPaused, 3); // 3
+        assert_eq!(t.get_type_records(SecurityEventType::ContractPaused, 0, 10), vec![1, 3]);
+        assert_eq!(t.get_type_records(SecurityEventType::ContractResumed, 0, 10), vec![2]);
+        assert_eq!(t.get_type_records(SecurityEventType::ContractPaused, 1, 5), vec![3]);
+        assert_eq!(
+            t.get_type_records(SecurityEventType::EmergencyAction, 0, 10),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[ink::test]
+    fn pagination_with_overflowing_limit_does_not_panic() {
+        let mut t = AuditTrail::new();
+        log(&mut t, acct(1), SecurityEventType::OracleChanged, 1);
+        assert_eq!(t.get_actor_records(acct(1), 0, u64::MAX), vec![1]);
+        assert_eq!(t.get_type_records(SecurityEventType::OracleChanged, 1, u64::MAX), Vec::<u64>::new());
+    }
+}

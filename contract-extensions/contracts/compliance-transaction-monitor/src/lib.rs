@@ -708,4 +708,121 @@ pub mod transaction_monitor {
             assert_eq!(test::recorded_events().count() - base, 3);
         }
     }
+
+    #[cfg(test)]
+    mod strengthened_tests {
+        use super::*;
+        use ink::env::test;
+
+        fn setup() -> (TransactionMonitor, test::DefaultAccounts<ink::env::DefaultEnvironment>) {
+            let accounts = test::default_accounts::<ink::env::DefaultEnvironment>();
+            test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
+            test::set_block_number::<ink::env::DefaultEnvironment>(1);
+            (TransactionMonitor::new(), accounts)
+        }
+
+        #[ink::test]
+        fn non_admin_cannot_set_reporter_or_deactivate_rule() {
+            let (mut m, a) = setup();
+            m.register_monitoring_rule(
+                RuleType::HighValueFlag,
+                RuleParameters::HighValue { threshold: 10 },
+                5,
+            )
+            .unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.bob);
+            assert_eq!(m.set_reporter(a.bob, true), Err(Error::Unauthorized));
+            assert_eq!(m.deactivate_rule(RuleType::HighValueFlag), Err(Error::Unauthorized));
+            assert!(m.get_rule(RuleType::HighValueFlag).unwrap().active);
+        }
+
+        #[ink::test]
+        fn reporter_can_record_until_revoked() {
+            let (mut m, a) = setup();
+            m.set_reporter(a.bob, true).unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.bob);
+            assert!(m.record_transaction(a.charlie, a.django, 1, None).is_ok());
+            test::set_caller::<ink::env::DefaultEnvironment>(a.alice);
+            m.set_reporter(a.bob, false).unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.bob);
+            assert_eq!(
+                m.record_transaction(a.charlie, a.django, 1, None),
+                Err(Error::Unauthorized)
+            );
+        }
+
+        #[ink::test]
+        fn unauthorized_record_changes_no_state() {
+            let (mut m, a) = setup();
+            m.register_monitoring_rule(
+                RuleType::HighValueFlag,
+                RuleParameters::HighValue { threshold: 10 },
+                5,
+            )
+            .unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.eve);
+            assert_eq!(
+                m.record_transaction(a.bob, a.charlie, 100, None),
+                Err(Error::Unauthorized)
+            );
+            assert_eq!(m.get_account_risk(a.bob), 0);
+            assert_eq!(m.get_flagged_count(a.bob), 0);
+        }
+
+        #[ink::test]
+        fn round_trip_tolerance_above_ten_thousand_bps_is_invalid() {
+            let (mut m, _) = setup();
+            assert_eq!(
+                m.register_monitoring_rule(
+                    RuleType::RoundTripDetection,
+                    RuleParameters::RoundTrip { window_blocks: 10, tolerance_bps: 10_001 },
+                    10
+                ),
+                Err(Error::InvalidParameters)
+            );
+            assert!(m
+                .register_monitoring_rule(
+                    RuleType::RoundTripDetection,
+                    RuleParameters::RoundTrip { window_blocks: 10, tolerance_bps: 10_000 },
+                    10
+                )
+                .is_ok());
+        }
+
+        #[ink::test]
+        fn structuring_lower_bound_is_half_the_threshold_inclusive() {
+            let (mut m, a) = setup();
+            m.register_monitoring_rule(
+                RuleType::StructuringDetection,
+                RuleParameters::Structuring { threshold: 1_000, min_count: 2, window_blocks: 100 },
+                30,
+            )
+            .unwrap();
+            // 499 is below half the threshold: never counted.
+            m.record_transaction(a.bob, a.charlie, 499, None).unwrap();
+            assert!(m.evaluate_transaction(a.bob, a.charlie, 500, None).flags.is_empty());
+            // 500 is counted; the next near-threshold transfer is the 2nd.
+            m.record_transaction(a.bob, a.charlie, 500, None).unwrap();
+            assert_eq!(
+                m.evaluate_transaction(a.bob, a.charlie, 999, None).flags,
+                vec![RuleType::StructuringDetection]
+            );
+        }
+
+        #[ink::test]
+        fn high_value_one_below_threshold_is_not_flagged_and_adds_no_risk() {
+            let (mut m, a) = setup();
+            m.register_monitoring_rule(
+                RuleType::HighValueFlag,
+                RuleParameters::HighValue { threshold: 50 },
+                20,
+            )
+            .unwrap();
+            let eval = m.record_transaction(a.bob, a.charlie, 49, None).unwrap();
+            assert!(eval.flags.is_empty());
+            assert_eq!(eval.risk_score, 0);
+            assert_eq!(m.get_account_risk(a.bob), 0);
+            assert_eq!(m.get_flagged_count(a.bob), 0);
+        }
+    }
 }
