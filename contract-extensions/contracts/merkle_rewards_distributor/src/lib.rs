@@ -198,3 +198,6 @@ mod merkle_rewards_distributor {
         }
     }
 }
+
+#[cfg(test)]
+mod extra_tests;
