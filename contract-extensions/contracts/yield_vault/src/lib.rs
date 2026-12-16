@@ -140,4 +140,67 @@ mod yield_vault {
             assert_eq!(vault.withdraw(500).unwrap(), 500);
         }
     }
+
+    #[cfg(test)]
+    mod prismn_coverage_tests {
+        use super::*;
+
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> {
+            ink::env::test::default_accounts::<ink::env::DefaultEnvironment>()
+        }
+        fn set_caller(c: AccountId) {
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c);
+        }
+        fn set_value(v: Balance) {
+            ink::env::test::set_value_transferred::<ink::env::DefaultEnvironment>(v);
+        }
+
+        #[ink::test]
+        fn zero_deposit_is_rejected() {
+            let a = accounts();
+            let mut vault = YieldVault::new(a.alice);
+            set_caller(a.bob);
+            set_value(0);
+            assert_eq!(vault.deposit(), Err(Error::ZeroAmount));
+        }
+
+        #[ink::test]
+        fn withdraw_rejects_zero_and_excess_shares() {
+            let a = accounts();
+            let mut vault = YieldVault::new(a.alice);
+            set_caller(a.bob);
+            set_value(100);
+            vault.deposit().unwrap();
+            assert_eq!(vault.withdraw(0), Err(Error::ZeroAmount));
+            assert_eq!(vault.withdraw(101), Err(Error::InsufficientShares));
+        }
+
+        #[ink::test]
+        fn only_manager_can_set_strategy_and_harvest() {
+            let a = accounts();
+            let mut vault = YieldVault::new(a.alice);
+            set_caller(a.bob);
+            assert_eq!(vault.set_strategy(Some(a.charlie)), Err(Error::Unauthorized));
+            set_value(10);
+            assert_eq!(vault.harvest_yield(), Err(Error::Unauthorized));
+            set_caller(a.alice);
+            vault.set_strategy(Some(a.charlie)).unwrap();
+            assert_eq!(vault.active_strategy(), Some(a.charlie));
+            set_value(0);
+            assert_eq!(vault.harvest_yield(), Err(Error::ZeroAmount));
+        }
+
+        #[ink::test]
+        fn deposit_updates_balances_and_totals() {
+            let a = accounts();
+            let mut vault = YieldVault::new(a.alice);
+            assert_eq!(vault.manager(), a.alice);
+            set_caller(a.bob);
+            set_value(250);
+            vault.deposit().unwrap();
+            assert_eq!(vault.balance_of(a.bob), 250);
+            assert_eq!(vault.total_assets(), 250);
+            assert_eq!(vault.total_shares(), 250);
+        }
+    }
 }
