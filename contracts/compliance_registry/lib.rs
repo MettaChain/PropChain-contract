@@ -9,6 +9,9 @@
 
 use propchain_traits::{ComplianceChecker, *};
 
+#[cfg(test)]
+mod coverage_tests;
+
 #[ink::contract]
 pub mod compliance_registry {
     use ink::prelude::vec::Vec;
