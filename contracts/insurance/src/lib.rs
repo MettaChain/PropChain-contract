@@ -3340,4 +3340,7 @@ pub use crate::propchain_insurance::{InsuranceError, PropertyInsurance};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod coverage_tests;
+
 pub mod submodules;
