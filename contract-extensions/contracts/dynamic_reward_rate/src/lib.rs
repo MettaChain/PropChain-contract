@@ -112,4 +112,47 @@ mod dynamic_reward_rate {
             assert_eq!(r.get_current_reward_rate(), 550);
         }
     }
+
+    #[cfg(test)]
+    mod extra_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> { ink::env::test::default_accounts::<ink::env::DefaultEnvironment>() }
+        fn set_caller(c: AccountId) { ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c); }
+
+        #[ink::test]
+        fn set_curve_requires_admin() {
+            let a = accounts(); set_caller(a.alice);
+            let mut r = DynamicRewardRate::new(100);
+            set_caller(a.bob);
+            assert_eq!(r.set_reward_curve(1, 10, 100), Err(Error::Unauthorized));
+            assert_eq!(r.notify_stake_changed(5), Err(Error::Unauthorized));
+            assert_eq!(r.set_fixed_rate(7), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn invalid_curve_rejected() {
+            let a = accounts(); set_caller(a.alice);
+            let mut r = DynamicRewardRate::new(100);
+            assert_eq!(r.set_reward_curve(1, 10, 0), Err(Error::CurveNotSet));
+            assert_eq!(r.set_reward_curve(20, 10, 100), Err(Error::CurveNotSet));
+            assert_eq!(r.get_current_reward_rate(), 100);
+        }
+
+        #[ink::test]
+        fn stake_above_target_yields_min_rate_without_overflow() {
+            let a = accounts(); set_caller(a.alice);
+            let mut r = DynamicRewardRate::new(100);
+            r.set_reward_curve(50, 500, 1_000).unwrap();
+            assert_eq!(r.notify_stake_changed(u128::MAX), Ok(50));
+            assert_eq!(r.get_current_reward_rate(), 50);
+        }
+
+        #[ink::test]
+        fn fixed_rate_updates_without_curve() {
+            let a = accounts(); set_caller(a.alice);
+            let mut r = DynamicRewardRate::new(100);
+            r.set_fixed_rate(250).unwrap();
+            assert_eq!(r.get_current_reward_rate(), 250);
+        }
+    }
 }

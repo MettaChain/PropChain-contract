@@ -189,4 +189,62 @@ mod cross_chain_bridge {
             assert!(b.return_bridge_transfer(id).is_ok());
         }
     }
+
+    #[cfg(test)]
+    mod extra_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> { ink::env::test::default_accounts::<ink::env::DefaultEnvironment>() }
+        fn set_caller(c: AccountId) { ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c); }
+
+        fn set_block(b: BlockNumber) { ink::env::test::set_block_number::<ink::env::DefaultEnvironment>(b); }
+
+        #[ink::test]
+        fn admin_configuration_guarded() {
+            let a = accounts(); set_caller(a.alice);
+            let mut b = CrossChainBridge::new(2, 100);
+            set_caller(a.bob);
+            assert_eq!(b.add_validator(a.bob), Err(Error::Unauthorized));
+            assert_eq!(b.remove_validator(a.bob), Err(Error::Unauthorized));
+            assert_eq!(b.set_validator_threshold(1), Err(Error::Unauthorized));
+            set_caller(a.alice);
+            b.set_validator_threshold(10).unwrap();
+            assert_eq!(b.validator_threshold(), (3, 3));
+            b.add_validator(a.bob).unwrap();
+            assert!(b.is_validator(a.bob));
+        }
+
+        #[ink::test]
+        fn attestation_requires_validator_and_rejects_replay() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut b = CrossChainBridge::new(2, 100);
+            b.add_validator(a.bob).unwrap();
+            let id = b.initiate_bridge_transfer(1, 1000, 42, a.django).unwrap();
+            set_caller(a.charlie);
+            assert_eq!(b.submit_attestation(id, vec![1]), Err(Error::Unauthorized));
+            set_caller(a.bob);
+            assert_eq!(b.submit_attestation(99, vec![1]), Err(Error::NotFound));
+            b.submit_attestation(id, vec![1]).unwrap();
+            assert_eq!(b.submit_attestation(id, vec![1]), Err(Error::Replay));
+        }
+
+        #[ink::test]
+        fn transfer_nonces_increment() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut b = CrossChainBridge::new(2, 100);
+            let id1 = b.initiate_bridge_transfer(1, 10, 42, a.django).unwrap();
+            let id2 = b.initiate_bridge_transfer(1, 10, 42, a.django).unwrap();
+            assert_ne!(id1, id2);
+            assert_ne!(b.get_transfer(id1).unwrap().nonce, b.get_transfer(id2).unwrap().nonce);
+        }
+
+        #[ink::test]
+        fn mint_without_attestations_and_early_return_fail() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut b = CrossChainBridge::new(2, 100);
+            let id = b.initiate_bridge_transfer(1, 1000, 42, a.django).unwrap();
+            assert_eq!(b.complete_bridge_mint(id, a.django, 1000, 5), Err(Error::InvalidSignature));
+            assert_eq!(b.return_bridge_transfer(id), Err(Error::TimeoutNotReached));
+            assert_eq!(b.return_bridge_transfer(77), Err(Error::NotFound));
+        }
+    }
 }

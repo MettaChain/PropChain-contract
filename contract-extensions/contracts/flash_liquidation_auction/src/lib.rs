@@ -160,4 +160,46 @@ mod flash_liquidation_auction {
             la.settle_auction(1).unwrap();
         }
     }
+
+    #[cfg(test)]
+    mod extra_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> { ink::env::test::default_accounts::<ink::env::DefaultEnvironment>() }
+        fn set_caller(c: AccountId) { ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c); }
+
+        fn set_value(v: Balance) { ink::env::test::set_value_transferred::<ink::env::DefaultEnvironment>(v); }
+        fn set_block(b: BlockNumber) { ink::env::test::set_block_number::<ink::env::DefaultEnvironment>(b); }
+
+        #[ink::test]
+        fn only_admin_sets_auction_blocks_and_fallback() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut la = FlashLiquidationAuction::new();
+            la.trigger_liquidation_auction(1).unwrap();
+            set_caller(a.bob);
+            assert_eq!(la.set_auction_blocks(5), Err(Error::Unauthorized));
+            assert_eq!(la.fallback_liquidation(1), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn bid_on_missing_auction_or_zero_bid_fails() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut la = FlashLiquidationAuction::new();
+            set_value(10);
+            assert_eq!(la.bid_on_liquidation(99, 10), Err(Error::NotFound));
+            la.trigger_liquidation_auction(1).unwrap();
+            assert_eq!(la.bid_on_liquidation(1, 0), Err(Error::InvalidBid));
+        }
+
+        #[ink::test]
+        fn settle_before_end_fails_and_double_settle_fails() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut la = FlashLiquidationAuction::new();
+            assert_eq!(la.settle_auction(1), Err(Error::NotFound));
+            la.trigger_liquidation_auction(1).unwrap();
+            assert_eq!(la.settle_auction(1), Err(Error::AuctionActive));
+            set_block(50);
+            la.settle_auction(1).unwrap();
+            assert_eq!(la.settle_auction(1), Err(Error::AuctionEnded));
+        }
+    }
 }

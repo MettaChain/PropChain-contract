@@ -142,4 +142,59 @@ mod hoa_voting {
             assert!(v.get_proposal(id).unwrap().executed);
         }
     }
+
+    #[cfg(test)]
+    mod extra_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> { ink::env::test::default_accounts::<ink::env::DefaultEnvironment>() }
+        fn set_caller(c: AccountId) { ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c); }
+
+        fn set_block(b: BlockNumber) { ink::env::test::set_block_number::<ink::env::DefaultEnvironment>(b); }
+
+        #[ink::test]
+        fn non_member_cannot_create_proposal() {
+            let a = accounts(); set_caller(a.alice);
+            let mut v = HoaVoting::new(a.django, 10_000, 2000);
+            set_caller(a.bob);
+            assert_eq!(v.create_proposal(Hash::from([1u8; 32]), vec![], 100), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn double_vote_rejected() {
+            let a = accounts(); set_caller(a.alice);
+            let mut v = HoaVoting::new(a.django, 10_000, 2000);
+            v.set_member_shares(a.alice, 1000).unwrap();
+            let id = v.create_proposal(Hash::from([1u8; 32]), vec![], 100).unwrap();
+            v.cast_vote(id, true).unwrap();
+            assert!(v.has_voted(id, a.alice));
+            assert_eq!(v.cast_vote(id, false), Err(Error::AlreadyVoted));
+        }
+
+        #[ink::test]
+        fn vote_on_missing_proposal_or_after_end_fails() {
+            let a = accounts(); set_caller(a.alice);
+            let mut v = HoaVoting::new(a.django, 10_000, 2000);
+            v.set_member_shares(a.alice, 1000).unwrap();
+            assert_eq!(v.cast_vote(42, true), Err(Error::NotFound));
+            let id = v.create_proposal(Hash::from([1u8; 32]), vec![], 10).unwrap();
+            set_block(50);
+            assert_eq!(v.cast_vote(id, true), Err(Error::VotingEnded));
+        }
+
+        #[ink::test]
+        fn execute_before_end_fails_and_missing_quorum_rejects() {
+            let a = accounts(); set_caller(a.alice);
+            let mut v = HoaVoting::new(a.django, 10_000, 2000);
+            v.set_member_shares(a.alice, 1000).unwrap();
+            let id = v.create_proposal(Hash::from([1u8; 32]), vec![], 100).unwrap();
+            v.cast_vote(id, true).unwrap();
+            assert_eq!(v.execute_proposal(id), Err(Error::VotingActive));
+            set_block(200);
+            assert_eq!(v.execute_proposal(id), Ok(()));
+            let p = v.get_proposal(id).unwrap();
+            assert!(p.rejected);
+            assert!(!p.executed);
+            assert_eq!(v.execute_proposal(id), Err(Error::InvalidState));
+        }
+    }
 }
