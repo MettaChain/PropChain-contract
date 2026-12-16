@@ -709,4 +709,133 @@ pub mod bridge_message_passing {
             assert_eq!(test::recorded_events().count() - before, 2);
         }
     }
+
+    #[cfg(test)]
+    mod strengthened_tests {
+        use super::*;
+        use ink::env::test;
+
+        type Accounts = test::DefaultAccounts<ink::env::DefaultEnvironment>;
+
+        fn setup() -> (BridgeMessagePassing, Accounts) {
+            let a = test::default_accounts::<ink::env::DefaultEnvironment>();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.alice);
+            let mut b = BridgeMessagePassing::new(1, 2, 1_000_000);
+            b.add_validator(a.bob).unwrap();
+            b.add_validator(a.charlie).unwrap();
+            (b, a)
+        }
+
+        fn body() -> Vec<u8> {
+            vec![0xDE, 0xAD, 0xBE, 0xEF, 1]
+        }
+
+        #[ink::test]
+        fn adding_an_existing_validator_is_a_no_op() {
+            let (mut b, a) = setup();
+            assert_eq!(b.get_validators().len(), 2);
+            b.add_validator(a.bob).unwrap();
+            assert_eq!(b.get_validators().len(), 2);
+        }
+
+        #[ink::test]
+        fn validator_set_is_capped() {
+            let (mut b, _) = setup();
+            let mut n: u8 = 100;
+            while b.get_validators().len() < MAX_VALIDATORS {
+                b.add_validator(AccountId::from([n; 32])).unwrap();
+                n += 1;
+            }
+            assert_eq!(b.get_validators().len(), MAX_VALIDATORS);
+            assert_eq!(
+                b.add_validator(AccountId::from([200u8; 32])),
+                Err(Error::ValidatorLimit)
+            );
+        }
+
+        #[ink::test]
+        fn message_ids_differ_when_any_field_differs() {
+            let (b, a) = setup();
+            let base = b.compute_message_id(1, 0, a.eve, body());
+            assert_eq!(base, b.compute_message_id(1, 0, a.eve, body()));
+            assert_ne!(base, b.compute_message_id(2, 0, a.eve, body()));
+            assert_ne!(base, b.compute_message_id(1, 1, a.eve, body()));
+            assert_ne!(base, b.compute_message_id(1, 0, a.frank, body()));
+            assert_ne!(base, b.compute_message_id(1, 0, a.eve, vec![0xDE, 0xAD, 0xBE, 0xEF, 2]));
+        }
+
+        #[ink::test]
+        fn nonces_increase_sequentially_across_targets() {
+            let (mut b, a) = setup();
+            let id0 = b.send_message(2, a.eve, body()).unwrap();
+            let id1 = b.send_message(2, a.frank, body()).unwrap();
+            let id2 = b.send_message(3, a.eve, body()).unwrap();
+            assert_eq!(b.get_outbound(id0).unwrap().nonce, 0);
+            assert_eq!(b.get_outbound(id1).unwrap().nonce, 1);
+            assert_eq!(b.get_outbound(id2).unwrap().nonce, 2);
+            assert_eq!(b.get_outbound(id2).unwrap().destination_chain, 3);
+            assert_ne!(id0, id1);
+            assert_ne!(id0, id2);
+        }
+
+        #[ink::test]
+        fn execute_rejects_payloads_shorter_than_a_selector() {
+            let (mut b, a) = setup();
+            let short = vec![1u8, 2, 3];
+            let id = b.compute_message_id(9, 0, a.eve, short.clone());
+            assert_eq!(b.execute_message(id, 9, 0, a.eve, short), Err(Error::EmptyPayload));
+            assert_eq!(
+                b.execute_message(id, 9, 0, a.eve, Vec::new()),
+                Err(Error::EmptyPayload)
+            );
+        }
+
+        #[ink::test]
+        fn execute_rejects_oversized_payloads() {
+            let (mut b, a) = setup();
+            let big = vec![1u8; MAX_PAYLOAD_BYTES + 1];
+            let id = b.compute_message_id(9, 0, a.eve, big.clone());
+            assert_eq!(b.execute_message(id, 9, 0, a.eve, big), Err(Error::PayloadTooLarge));
+        }
+
+        #[ink::test]
+        fn retry_requires_a_known_matching_failed_message() {
+            let (mut b, a) = setup();
+            let id = b.compute_message_id(9, 0, a.eve, body());
+            // Unknown message.
+            assert_eq!(
+                b.retry_message(id, 9, 0, a.eve, body()),
+                Err(Error::MessageNotFound)
+            );
+            // Fields that do not hash to the id.
+            assert_eq!(
+                b.retry_message(id, 9, 1, a.eve, body()),
+                Err(Error::MessageIdMismatch)
+            );
+            // A pending (not failed) message cannot be retried.
+            test::set_caller::<ink::env::DefaultEnvironment>(a.bob);
+            b.submit_message_attestation(id, [0u8; 64]).unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.alice);
+            assert_eq!(
+                b.retry_message(id, 9, 0, a.eve, body()),
+                Err(Error::InvalidStatus)
+            );
+        }
+
+        #[ink::test]
+        fn attestation_after_cancellation_is_refused() {
+            let (mut b, a) = setup();
+            let id = b.compute_message_id(9, 0, a.eve, body());
+            test::set_caller::<ink::env::DefaultEnvironment>(a.bob);
+            b.submit_message_attestation(id, [0u8; 64]).unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.alice);
+            b.cancel_message(id).unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.charlie);
+            assert_eq!(
+                b.submit_message_attestation(id, [0u8; 64]),
+                Err(Error::InvalidStatus)
+            );
+            assert_eq!(b.get_inbound(id).unwrap().attestations.len(), 1);
+        }
+    }
 }
