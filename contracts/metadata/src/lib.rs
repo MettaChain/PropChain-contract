@@ -1203,4 +1203,203 @@ mod propchain_metadata {
             );
         }
     }
+    #[cfg(test)]
+    mod regression_tests {
+        use ink::env::{test, DefaultEnvironment};
+
+        use super::*;
+
+        fn setup() -> AdvancedMetadataRegistry {
+            test::set_caller::<DefaultEnvironment>(
+                test::default_accounts::<DefaultEnvironment>().alice,
+            );
+            AdvancedMetadataRegistry::new()
+        }
+
+        fn core() -> CoreMetadata {
+            CoreMetadata {
+                name: "Harbor Loft".into(),
+                location: "Porto, PT".into(),
+                size_sqm: 120,
+                property_type: MetadataPropertyType::Commercial,
+                valuation: 500_000,
+                legal_description: "Leasehold unit".into(),
+                coordinates: None,
+                year_built: None,
+                bedrooms: None,
+                bathrooms: None,
+                zoning: None,
+            }
+        }
+
+        fn ipfs_with(cid: Option<&str>) -> IpfsResources {
+            IpfsResources {
+                metadata_cid: cid.map(String::from),
+                documents_cid: None,
+                images_cid: None,
+                legal_docs_cid: None,
+                virtual_tour_cid: None,
+                floor_plans_cid: None,
+            }
+        }
+
+        fn as_user(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        #[ink::test]
+        fn queries_on_unknown_property_are_empty_or_not_found() {
+            let contract = setup();
+            assert!(contract.get_metadata(7).is_none());
+            assert!(contract.get_core_metadata(7).is_none());
+            assert!(contract.get_multimedia(7).is_none());
+            assert!(contract.get_legal_documents(7).is_empty());
+            assert_eq!(contract.current_version(7), None);
+            assert_eq!(
+                contract.verify_content_hash(7, [0u8; 32].into()),
+                Err(Error::PropertyNotFound)
+            );
+            assert_eq!(contract.total_properties(), 0);
+        }
+
+        #[ink::test]
+        fn core_metadata_validation_rejects_bad_fields() {
+            let mut contract = setup();
+            let mut c = core();
+            c.location = String::new();
+            assert_eq!(
+                contract.create_metadata(1, c, ipfs_with(None), [1u8; 32].into()),
+                Err(Error::RequiredFieldMissing)
+            );
+            let mut c = core();
+            c.legal_description = String::new();
+            assert_eq!(
+                contract.create_metadata(1, c, ipfs_with(None), [1u8; 32].into()),
+                Err(Error::RequiredFieldMissing)
+            );
+            let mut c = core();
+            c.size_sqm = 0;
+            assert_eq!(
+                contract.create_metadata(1, c, ipfs_with(None), [1u8; 32].into()),
+                Err(Error::InvalidMetadata)
+            );
+            // Nothing was stored by the failed attempts.
+            assert_eq!(contract.total_properties(), 0);
+            assert!(contract.get_metadata(1).is_none());
+        }
+
+        #[ink::test]
+        fn ipfs_cid_format_is_enforced() {
+            let mut contract = setup();
+            for bad in ["", "Qm123", "zzzzzzzzzzzzzzzz", "bshort"] {
+                assert_eq!(
+                    contract.create_metadata(1, core(), ipfs_with(Some(bad)), [1u8; 32].into()),
+                    Err(Error::InvalidIpfsCid),
+                    "cid {bad:?}"
+                );
+            }
+            // CIDv0: "Qm" + 44 characters = 46.
+            let v0 = String::from("Qm") + &"a".repeat(44);
+            assert_eq!(v0.len(), 46);
+            assert_eq!(
+                contract.create_metadata(1, core(), ipfs_with(Some(v0.as_str())), [1u8; 32].into()),
+                Ok(())
+            );
+            // No CID at all is allowed.
+            assert_eq!(
+                contract.create_metadata(2, core(), ipfs_with(None), [2u8; 32].into()),
+                Ok(())
+            );
+        }
+
+        #[ink::test]
+        fn content_hash_verification_and_type_index() {
+            let mut contract = setup();
+            assert_eq!(
+                contract.create_metadata(5, core(), ipfs_with(None), [9u8; 32].into()),
+                Ok(())
+            );
+            assert_eq!(contract.verify_content_hash(5, [9u8; 32].into()), Ok(true));
+            assert_eq!(contract.verify_content_hash(5, [8u8; 32].into()), Ok(false));
+            assert_eq!(
+                contract.get_properties_by_type(MetadataPropertyType::Commercial),
+                vec![5]
+            );
+            assert!(contract
+                .get_properties_by_type(MetadataPropertyType::Land)
+                .is_empty());
+            assert_eq!(contract.get_core_metadata(5).unwrap().name, "Harbor Loft");
+        }
+
+        #[ink::test]
+        fn admin_functions_reject_non_admin_callers() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            assert_eq!(contract.admin(), accounts.alice);
+            as_user(accounts.bob);
+            assert_eq!(contract.add_verifier(accounts.charlie), Err(Error::Unauthorized));
+            assert_eq!(contract.remove_verifier(accounts.charlie), Err(Error::Unauthorized));
+            assert_eq!(contract.update_limits(1, 1, 1), Err(Error::Unauthorized));
+            as_user(accounts.alice);
+            assert_eq!(contract.add_verifier(accounts.charlie), Ok(()));
+            assert_eq!(contract.remove_verifier(accounts.charlie), Ok(()));
+        }
+
+        #[ink::test]
+        fn custom_attributes_respect_ownership_and_configured_limit() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            as_user(accounts.bob);
+            contract
+                .create_metadata(1, core(), ipfs_with(None), [1u8; 32].into())
+                .unwrap();
+            // Unrelated account is rejected; unknown property reports not found.
+            as_user(accounts.charlie);
+            assert_eq!(
+                contract.add_custom_attribute(1, "k".into(), MetadataValue::Number(1), false),
+                Err(Error::Unauthorized)
+            );
+            assert_eq!(
+                contract.add_custom_attribute(99, "k".into(), MetadataValue::Number(1), false),
+                Err(Error::PropertyNotFound)
+            );
+            // Admin lowers the limit to one attribute.
+            as_user(accounts.alice);
+            contract.update_limits(1, 100, 50).unwrap();
+            // The owner adds one attribute, the second exceeds the limit.
+            as_user(accounts.bob);
+            assert_eq!(
+                contract.add_custom_attribute(1, "a".into(), MetadataValue::Boolean(true), true),
+                Ok(())
+            );
+            assert_eq!(
+                contract.add_custom_attribute(1, "b".into(), MetadataValue::Number(2), false),
+                Err(Error::SizeLimitExceeded)
+            );
+            assert_eq!(contract.get_metadata(1).unwrap().custom_attributes.len(), 1);
+            // The admin may also write to a property it does not own.
+            as_user(accounts.alice);
+            contract.update_limits(5, 100, 50).unwrap();
+            assert_eq!(
+                contract.add_custom_attribute(1, "c".into(), MetadataValue::Date(3), false),
+                Ok(())
+            );
+        }
+
+        #[ink::test]
+        fn finalize_requires_owner_or_admin() {
+            let accounts = test::default_accounts::<DefaultEnvironment>();
+            let mut contract = setup();
+            as_user(accounts.bob);
+            contract
+                .create_metadata(1, core(), ipfs_with(None), [1u8; 32].into())
+                .unwrap();
+            as_user(accounts.charlie);
+            assert_eq!(contract.finalize_metadata(1), Err(Error::Unauthorized));
+            assert_eq!(contract.finalize_metadata(404), Err(Error::PropertyNotFound));
+            as_user(accounts.bob);
+            assert_eq!(contract.finalize_metadata(1), Ok(()));
+            assert!(contract.get_metadata(1).unwrap().is_finalized);
+        }
+    }
 }
