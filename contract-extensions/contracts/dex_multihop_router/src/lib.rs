@@ -214,4 +214,115 @@ mod dex_multihop_router {
             assert_eq!(res, Err(Error::DeadlineExceeded));
         }
     }
+    #[cfg(test)]
+    mod regression_tests {
+        use super::*;
+
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> {
+            ink::env::test::default_accounts::<ink::env::DefaultEnvironment>()
+        }
+        fn set_caller(c: AccountId) {
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c);
+        }
+        fn set_block(b: BlockNumber) {
+            ink::env::test::set_block_number::<ink::env::DefaultEnvironment>(b);
+        }
+
+        #[ink::test]
+        fn factory_getter_returns_constructor_argument() {
+            let a = accounts();
+            set_caller(a.alice);
+            let r = DexMultihopRouter::new(a.django);
+            assert_eq!(r.factory(), a.django);
+        }
+
+        #[ink::test]
+        fn empty_and_single_token_paths_are_invalid_for_quotes() {
+            let a = accounts();
+            set_caller(a.alice);
+            let r = DexMultihopRouter::new(a.alice);
+            assert_eq!(r.get_amounts_out(100, vec![]), Err(Error::InvalidPath));
+            assert_eq!(r.get_amounts_out(100, vec![a.bob]), Err(Error::InvalidPath));
+        }
+
+        #[ink::test]
+        fn quote_over_unregistered_pair_reports_pool_not_found() {
+            let a = accounts();
+            set_caller(a.alice);
+            let r = DexMultihopRouter::new(a.alice);
+            assert_eq!(
+                r.get_amounts_out(100, vec![a.bob, a.charlie]),
+                Err(Error::PoolNotFound)
+            );
+        }
+
+        #[ink::test]
+        fn swap_rejects_short_paths_when_deadline_is_valid() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut r = DexMultihopRouter::new(a.alice);
+            set_block(1);
+            assert_eq!(
+                r.swap_exact_tokens_for_tokens(100, 1, vec![a.bob], 10),
+                Err(Error::InvalidPath)
+            );
+            assert_eq!(
+                r.swap_exact_tokens_for_tokens(100, 1, vec![], 10),
+                Err(Error::InvalidPath)
+            );
+        }
+
+        #[ink::test]
+        fn deadline_is_checked_before_path_validation() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut r = DexMultihopRouter::new(a.alice);
+            set_block(10);
+            assert_eq!(
+                r.swap_exact_tokens_for_tokens(100, 1, vec![a.bob], 9),
+                Err(Error::DeadlineExceeded)
+            );
+        }
+
+        #[ink::test]
+        fn swap_at_the_deadline_block_passes_the_deadline_check() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut r = DexMultihopRouter::new(a.alice);
+            set_block(10);
+            // Deadline == current block is allowed; the next failure is the missing pool.
+            assert_eq!(
+                r.swap_exact_tokens_for_tokens(100, 1, vec![a.bob, a.charlie], 10),
+                Err(Error::PoolNotFound)
+            );
+        }
+
+        #[ink::test]
+        fn failed_swap_releases_the_reentrancy_guard() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut r = DexMultihopRouter::new(a.alice);
+            set_block(1);
+            let first = r.swap_exact_tokens_for_tokens(100, 1, vec![a.bob, a.charlie], 10);
+            let second = r.swap_exact_tokens_for_tokens(100, 1, vec![a.bob, a.charlie], 10);
+            assert_eq!(first, Err(Error::PoolNotFound));
+            assert_eq!(second, Err(Error::PoolNotFound));
+        }
+
+        #[ink::test]
+        fn only_admin_can_register_pools_even_for_new_pairs() {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut r = DexMultihopRouter::new(a.alice);
+            set_caller(a.charlie);
+            assert_eq!(
+                r.register_pool(a.bob, a.charlie, a.django),
+                Err(Error::Unauthorized)
+            );
+            set_caller(a.alice);
+            assert_eq!(r.register_pool(a.bob, a.charlie, a.django), Ok(()));
+            // Re-registering (overwriting) a pair is permitted for the admin.
+            assert_eq!(r.register_pool(a.bob, a.charlie, a.eve), Ok(()));
+        }
+    }
 }

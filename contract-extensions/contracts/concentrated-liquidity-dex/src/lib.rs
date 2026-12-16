@@ -616,4 +616,114 @@ pub mod concentrated_liquidity_dex {
             assert_eq!(test::recorded_events().count(), 3);
         }
     }
+    #[cfg(test)]
+    mod regression_tests {
+        use super::*;
+        use ink::env::test;
+
+        type Accounts = test::DefaultAccounts<ink::env::DefaultEnvironment>;
+
+        fn setup() -> (ConcentratedLiquidityDex, Accounts) {
+            let accounts = test::default_accounts::<ink::env::DefaultEnvironment>();
+            test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
+            (ConcentratedLiquidityDex::new(30, 10, 0), accounts)
+        }
+
+        fn as_user(who: AccountId) {
+            test::set_caller::<ink::env::DefaultEnvironment>(who);
+        }
+
+        #[ink::test]
+        fn position_ids_increment_and_are_not_reused_after_removal() {
+            let (mut d, a) = setup();
+            as_user(a.bob);
+            let first = d.add_concentrated_liquidity(-100, 100, 1_000, 1_000).unwrap();
+            let second = d.add_concentrated_liquidity(-100, 100, 1_000, 1_000).unwrap();
+            assert_eq!((first, second), (1, 2));
+            d.remove_concentrated_liquidity(first).unwrap();
+            let third = d.add_concentrated_liquidity(-100, 100, 1_000, 1_000).unwrap();
+            assert_eq!(third, 3);
+            assert_eq!(d.get_position_ids(), vec![2, 3]);
+        }
+
+        #[ink::test]
+        fn removing_without_swaps_returns_the_original_deposit() {
+            let (mut d, a) = setup();
+            as_user(a.bob);
+            let id = d.add_concentrated_liquidity(-100, 100, 700, 300).unwrap();
+            assert_eq!(d.remove_concentrated_liquidity(id), Ok((700, 300)));
+            assert_eq!(d.get_active_liquidity(), 0);
+        }
+
+        #[ink::test]
+        fn unknown_positions_are_reported_as_not_found() {
+            let (mut d, a) = setup();
+            as_user(a.bob);
+            assert!(d.get_position(42).is_none());
+            assert_eq!(d.pending_fees(42), None);
+            assert_eq!(d.collect_fees(42), Err(Error::PositionNotFound));
+            assert_eq!(d.remove_concentrated_liquidity(42), Err(Error::PositionNotFound));
+            assert_eq!(d.transfer_position(42, a.charlie), Err(Error::PositionNotFound));
+        }
+
+        #[ink::test]
+        fn swap_in_the_opposite_direction_moves_reserves_and_credits_token1_fees() {
+            let (mut d, a) = setup();
+            as_user(a.bob);
+            let id = d.add_concentrated_liquidity(-100, 100, 100_000, 100_000).unwrap();
+            // Sell token1: fee = 10_000 * 30 / 10_000 = 30, net = 9_970, price 1.0.
+            assert_eq!(d.swap(false, 10_000), Ok(9_970));
+            let p = d.get_position(id).unwrap();
+            assert_eq!(p.amount0, 100_000 - 9_970);
+            assert_eq!(p.amount1, 100_000 + 9_970);
+            assert_eq!(d.pending_fees(id), Some((0, 30)));
+        }
+
+        #[ink::test]
+        fn a_zero_fee_pool_accrues_no_fees() {
+            let (mut d, a) = setup();
+            as_user(a.alice);
+            d.set_fee_bps(0).unwrap();
+            as_user(a.bob);
+            let id = d.add_concentrated_liquidity(-100, 100, 100_000, 100_000).unwrap();
+            assert_eq!(d.swap(true, 1_000), Ok(1_000));
+            assert_eq!(d.pending_fees(id), Some((0, 0)));
+        }
+
+        #[ink::test]
+        fn admin_setters_validate_input_and_authorization() {
+            let (mut d, a) = setup();
+            as_user(a.bob);
+            assert_eq!(d.set_fee_bps(10), Err(Error::Unauthorized));
+            as_user(a.alice);
+            assert_eq!(d.set_fee_bps(10_000), Err(Error::InvalidFee));
+            assert_eq!(d.set_fee_bps(100), Ok(()));
+            assert_eq!(d.set_current_tick(2_001), Err(Error::InvalidTickRange));
+            assert_eq!(d.set_current_tick(-2_001), Err(Error::InvalidTickRange));
+            assert_eq!(d.set_current_tick(-2_000), Ok(()));
+            assert_eq!(d.get_current_tick(), -2_000);
+        }
+
+        #[ink::test]
+        fn price_queries_match_the_tick_function() {
+            let (mut d, a) = setup();
+            assert_eq!(d.get_price(), PRICE_SCALE);
+            assert_eq!(d.price_at_tick(50), tick_to_price(50));
+            as_user(a.alice);
+            d.set_current_tick(50).unwrap();
+            assert_eq!(d.get_price(), tick_to_price(50));
+            assert!(d.get_price() > PRICE_SCALE);
+        }
+
+        #[ink::test]
+        fn transferred_position_is_removable_only_by_the_new_owner() {
+            let (mut d, a) = setup();
+            as_user(a.bob);
+            let id = d.add_concentrated_liquidity(-100, 100, 1_000, 1_000).unwrap();
+            d.transfer_position(id, a.charlie).unwrap();
+            assert_eq!(d.remove_concentrated_liquidity(id), Err(Error::Unauthorized));
+            as_user(a.charlie);
+            assert_eq!(d.remove_concentrated_liquidity(id), Ok((1_000, 1_000)));
+        }
+    }
 }
