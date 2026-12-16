@@ -834,3 +834,6 @@ pub mod lmsr_prediction_market {
         }
     }
 }
+
+#[cfg(test)]
+mod extra_tests;

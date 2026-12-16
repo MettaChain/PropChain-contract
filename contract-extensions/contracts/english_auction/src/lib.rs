@@ -157,3 +157,6 @@ mod english_auction {
         }
     }
 }
+
+#[cfg(test)]
+mod extra_tests;
