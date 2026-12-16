@@ -15,6 +15,7 @@ NC='\033[0m' # No Color
 # Configuration
 CONTRACTS_DIR="contracts"
 TESTS_DIR="tests"
+EXTENSIONS_DIR="contract-extensions/contracts"
 WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Test types
@@ -71,11 +72,12 @@ check_prerequisites() {
 # Run unit tests
 run_unit_tests() {
     log_info "Running unit tests..."
+    local status=0
     
     cd "$WORKSPACE_ROOT"
     
     # Run workspace unit tests
-    cargo test --lib --bins
+    cargo test --lib --bins || status=1
     
     # Run contract-specific unit tests
     cd "$CONTRACTS_DIR"
@@ -83,18 +85,34 @@ run_unit_tests() {
         if [ -f "$contract_dir/Cargo.toml" ]; then
             log_info "Running unit tests for contract: $contract_dir"
             cd "$contract_dir"
-            cargo test --lib
+            cargo test --lib || status=1
             cd ..
         fi
     done
     
     cd "$WORKSPACE_ROOT"
+
+    # Contract extensions are separate crates; only those declaring their own
+    # [workspace] can be built from outside the root workspace.
+    local manifest
+    for manifest in "$EXTENSIONS_DIR"/*/Cargo.toml; do
+        [ -f "$manifest" ] || continue
+        if ! grep -q '^\[workspace\]' "$manifest"; then
+            log_warning "Skipping extension without its own [workspace]: $manifest"
+            continue
+        fi
+        log_info "Running unit tests for extension: $manifest"
+        cargo test --manifest-path "$manifest" --lib || status=1
+    done
+
+    [ "$status" -eq 0 ] || return 1
     log_success "Unit tests completed"
 }
 
 # Run integration tests
 run_integration_tests() {
     log_info "Running integration tests..."
+    local status=0
     
     cd "$WORKSPACE_ROOT"
     
@@ -104,7 +122,7 @@ run_integration_tests() {
         for test_file in *.rs; do
             if [ -f "$test_file" ]; then
                 log_info "Running integration test: $test_file"
-                cargo test --test "${test_file%.rs}"
+                cargo test --test "${test_file%.rs}" || status=1
             fi
         done
         cd "$WORKSPACE_ROOT"
@@ -118,12 +136,13 @@ run_integration_tests() {
         if [ -f "$contract_dir/Cargo.toml" ]; then
             cd "$contract_dir"
             # Run tests with all features
-            cargo test --all-features
+            cargo test --all-features || status=1
             cd ..
         fi
     done
     
     cd "$WORKSPACE_ROOT"
+    [ "$status" -eq 0 ] || return 1
     log_success "Integration tests completed"
 }
 
@@ -167,6 +186,7 @@ run_e2e_tests() {
 # Run contract tests with cargo-contract
 run_contract_tests() {
     log_info "Running contract-specific tests..."
+    local status=0
     
     cd "$WORKSPACE_ROOT/$CONTRACTS_DIR"
     
@@ -174,12 +194,13 @@ run_contract_tests() {
         if [ -f "$contract_dir/Cargo.toml" ]; then
             log_info "Running contract tests for: $contract_dir"
             cd "$contract_dir"
-            cargo contract test
+            cargo contract test || status=1
             cd ..
         fi
     done
     
     cd "$WORKSPACE_ROOT"
+    [ "$status" -eq 0 ] || return 1
     log_success "Contract tests completed"
 }
 

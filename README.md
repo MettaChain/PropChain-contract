@@ -98,7 +98,9 @@ cargo test                 # Run all tests including integration
 ./scripts/e2e-test.sh                  # Run E2E tests
 
 # Load Testing (Performance Validation)
-./scripts/load_test.sh                 # Run full load test suite
+./scripts/load_test.sh full            # Run full load test suite (no argument shows help)
+bash scripts/load_test.test.sh         # Smoke-test the load test entrypoints (no compile)
+bash scripts/test.test.sh              # Smoke-test scripts/test.sh (no compile)
 cargo test --package propchain-tests load_test_concurrent_registration_light --release  # Quick validation
 cargo test --package propchain-tests stress_test_mass_registration --release  # Stress test
 ```

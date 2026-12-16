@@ -128,4 +128,89 @@ mod tests {
         guard.exit();
         assert!(!guard.is_locked());
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum CallError {
+        Reentrant,
+        Failed,
+    }
+
+    impl From<ReentrancyError> for CallError {
+        fn from(_: ReentrancyError) -> Self {
+            CallError::Reentrant
+        }
+    }
+
+    #[derive(Default)]
+    struct Protected {
+        reentrancy_guard: ReentrancyGuard,
+        runs: u32,
+    }
+
+    impl Protected {
+        fn run(&mut self, fail: bool) -> Result<(), CallError> {
+            non_reentrant!(self, {
+                if fail {
+                    return Err(CallError::Failed);
+                }
+                self.runs += 1;
+                Ok(())
+            })
+        }
+
+        fn run_nested(&mut self) -> Result<Result<(), CallError>, CallError> {
+            non_reentrant!(self, { Ok::<_, CallError>(self.run(false)) })
+        }
+    }
+
+    #[test]
+    fn default_guard_is_unlocked() {
+        assert!(!ReentrancyGuard::default().is_locked());
+    }
+
+    #[test]
+    fn rejected_enter_keeps_the_guard_locked() {
+        let mut guard = ReentrancyGuard::new();
+        assert!(guard.enter().is_ok());
+        assert!(guard.enter().is_err());
+        assert!(guard.is_locked());
+    }
+
+    #[test]
+    fn exit_on_unlocked_guard_is_harmless() {
+        let mut guard = ReentrancyGuard::new();
+        guard.exit();
+        assert!(!guard.is_locked());
+        assert!(guard.enter().is_ok());
+    }
+
+    #[test]
+    fn macro_rejects_nested_call_and_unlocks_afterwards() {
+        let mut target = Protected::default();
+
+        assert_eq!(target.run_nested(), Ok(Err(CallError::Reentrant)));
+        assert_eq!(target.runs, 0, "the reentrant body must not run");
+        assert!(!target.reentrancy_guard.is_locked());
+        assert_eq!(target.run(false), Ok(()));
+        assert_eq!(target.runs, 1);
+    }
+
+    #[test]
+    fn macro_unlocks_when_the_body_returns_an_error() {
+        let mut target = Protected::default();
+
+        assert_eq!(target.run(true), Err(CallError::Failed));
+        assert!(!target.reentrancy_guard.is_locked());
+        assert_eq!(target.run(false), Ok(()));
+    }
+
+    #[test]
+    fn macro_does_not_run_the_body_while_locked() {
+        let mut target = Protected::default();
+        assert!(target.reentrancy_guard.enter().is_ok());
+
+        assert_eq!(target.run(false), Err(CallError::Reentrant));
+        assert_eq!(target.runs, 0);
+        assert!(target.reentrancy_guard.is_locked());
+    }
 }

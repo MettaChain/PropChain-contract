@@ -155,5 +155,75 @@ mod stableswap_amm {
             assert!(out > 0);
             assert!(amm.lp_balance_of(a.alice) > 0);
         }
+
+        fn funded_pool() -> StableswapAmm {
+            let a = accounts();
+            set_caller(a.alice);
+            let mut amm = StableswapAmm::new(vec![a.bob, a.charlie], 100);
+            amm.add_liquidity(vec![1_000_000, 1_000_000], 0).unwrap();
+            amm
+        }
+
+        #[ink::test]
+        fn balanced_deposit_and_withdrawal_are_proportional() {
+            let a = accounts();
+            let mut amm = funded_pool();
+            assert_eq!(amm.total_supply(), 2_000_000);
+
+            let out = amm.remove_liquidity(1_000_000, vec![0, 0]).unwrap();
+
+            assert_eq!(out, vec![500_000, 500_000]);
+            assert_eq!(amm.balances(), vec![500_000, 500_000]);
+            assert_eq!(amm.lp_balance_of(a.alice), 1_000_000);
+            assert_eq!(amm.total_supply(), 1_000_000);
+        }
+
+        #[ink::test]
+        fn swap_charges_fee_and_moves_balances() {
+            let mut amm = funded_pool();
+            assert_eq!(amm.swap(0, 1, 10_000, 0), Ok(9_996));
+            assert_eq!(amm.balances(), vec![1_010_000, 990_004]);
+        }
+
+        #[ink::test]
+        fn invalid_swaps_are_rejected_without_changing_balances() {
+            let mut amm = funded_pool();
+            assert_eq!(amm.swap(0, 0, 10, 0), Err(Error::InvalidConfig));
+            assert_eq!(amm.swap(0, 2, 10, 0), Err(Error::InvalidConfig));
+            assert_eq!(amm.swap(0, 1, 0, 0), Err(Error::InvalidConfig));
+            assert_eq!(amm.swap(0, 1, 10_000, 10_000), Err(Error::SlippageExceeded));
+            assert_eq!(amm.swap(0, 1, 5_000_000, 0), Err(Error::InsufficientLiquidity));
+            assert_eq!(amm.balances(), vec![1_000_000, 1_000_000]);
+        }
+
+        #[ink::test]
+        fn invalid_liquidity_calls_are_rejected() {
+            let a = accounts();
+            let mut amm = funded_pool();
+            assert_eq!(amm.add_liquidity(vec![1], 0), Err(Error::InvalidConfig));
+            assert_eq!(
+                amm.add_liquidity(vec![10, 10], u128::MAX),
+                Err(Error::SlippageExceeded)
+            );
+            assert_eq!(amm.remove_liquidity(1, vec![0]), Err(Error::InvalidConfig));
+            set_caller(a.bob);
+            assert_eq!(
+                amm.remove_liquidity(1, vec![0, 0]),
+                Err(Error::InsufficientLiquidity)
+            );
+            assert_eq!(amm.total_supply(), 2_000_000);
+        }
+
+        #[ink::test]
+        fn only_admin_can_change_the_fee() {
+            let a = accounts();
+            let mut amm = funded_pool();
+            set_caller(a.bob);
+            assert_eq!(amm.set_fee_bps(0), Err(Error::Unauthorized));
+
+            set_caller(a.alice);
+            assert_eq!(amm.set_fee_bps(0), Ok(()));
+            assert_eq!(amm.swap(0, 1, 10_000, 0), Ok(10_000));
+        }
     }
 }
