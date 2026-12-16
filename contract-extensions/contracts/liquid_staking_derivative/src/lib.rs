@@ -150,4 +150,141 @@ mod liquid_staking_derivative {
             assert_eq!(lsd.total_staked(), 1500);
         }
     }
+    #[cfg(test)]
+    mod regression_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> {
+            ink::env::test::default_accounts::<ink::env::DefaultEnvironment>()
+        }
+        fn set_caller(c: AccountId) {
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c);
+        }
+        fn set_value(v: Balance) {
+            ink::env::test::set_value_transferred::<ink::env::DefaultEnvironment>(v);
+        }
+        fn set_block(b: BlockNumber) {
+            ink::env::test::set_block_number::<ink::env::DefaultEnvironment>(b);
+        }
+        /// Admin is alice (default caller) because no caller is set before `new`.
+        fn fresh() -> (LiquidStakingDerivative, ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment>) {
+            let a = accounts();
+            set_caller(a.alice);
+            (LiquidStakingDerivative::new(10), a)
+        }
+
+        #[ink::test]
+        fn initial_rate_is_one_to_one_and_state_is_empty() {
+            let (lsd, a) = fresh();
+            assert_eq!(lsd.get_exchange_rate(), (1, 1));
+            assert_eq!(lsd.total_staked(), 0);
+            assert_eq!(lsd.total_shares(), 0);
+            assert_eq!(lsd.balance_of(a.bob), 0);
+        }
+
+        #[ink::test]
+        fn first_stake_mints_one_to_one_and_updates_accounting() {
+            let (mut lsd, a) = fresh();
+            set_caller(a.bob);
+            set_value(1_000);
+            assert_eq!(lsd.stake(), Ok(1_000));
+            assert_eq!(lsd.balance_of(a.bob), 1_000);
+            assert_eq!(lsd.total_staked(), 1_000);
+            assert_eq!(lsd.total_shares(), 1_000);
+            assert_eq!(lsd.get_exchange_rate(), (1_000, 1_000));
+        }
+
+        #[ink::test]
+        fn zero_value_stake_and_zero_unstake_are_rejected() {
+            let (mut lsd, a) = fresh();
+            set_caller(a.bob);
+            set_value(0);
+            assert_eq!(lsd.stake(), Err(Error::ZeroAmount));
+            assert_eq!(lsd.unstake(0), Err(Error::ZeroAmount));
+        }
+
+        #[ink::test]
+        fn rewards_make_later_stakers_receive_fewer_shares() {
+            let (mut lsd, a) = fresh();
+            set_caller(a.bob);
+            set_value(1_000);
+            lsd.stake().unwrap();
+            // Admin adds 1_000 rewards: 2_000 staked backing 1_000 shares.
+            set_caller(a.alice);
+            set_value(1_000);
+            lsd.add_rewards().unwrap();
+            assert_eq!(lsd.total_staked(), 2_000);
+            assert_eq!(lsd.total_shares(), 1_000);
+            // Charlie stakes 1_000 -> 1_000 * 1_000 / 2_000 = 500 shares.
+            set_caller(a.charlie);
+            set_value(1_000);
+            assert_eq!(lsd.stake(), Ok(500));
+            assert_eq!(lsd.total_staked(), 3_000);
+            assert_eq!(lsd.total_shares(), 1_500);
+        }
+
+        #[ink::test]
+        fn unstake_burns_balance_and_cannot_exceed_it() {
+            let (mut lsd, a) = fresh();
+            set_caller(a.bob);
+            set_value(1_000);
+            lsd.stake().unwrap();
+            assert_eq!(lsd.unstake(1_001), Err(Error::InsufficientShares));
+            assert_eq!(lsd.unstake(400), Ok(0));
+            assert_eq!(lsd.balance_of(a.bob), 600);
+            // Request ids increase per user.
+            assert_eq!(lsd.unstake(100), Ok(1));
+            assert_eq!(lsd.balance_of(a.bob), 500);
+            // Unstaking alone does not change pool accounting until withdrawal.
+            assert_eq!(lsd.total_staked(), 1_000);
+            assert_eq!(lsd.total_shares(), 1_000);
+        }
+
+        #[ink::test]
+        fn withdraw_before_unlock_or_for_unknown_request_fails() {
+            let (mut lsd, a) = fresh();
+            set_caller(a.bob);
+            set_value(1_000);
+            lsd.stake().unwrap();
+            set_block(5);
+            let id = lsd.unstake(500).unwrap(); // unlocks at block 15
+            set_block(14);
+            assert_eq!(lsd.withdraw(id), Err(Error::TooEarly));
+            assert_eq!(lsd.withdraw(99), Err(Error::NothingToWithdraw));
+            // Another account cannot claim bob's request.
+            set_caller(a.charlie);
+            set_block(20);
+            assert_eq!(lsd.withdraw(id), Err(Error::NothingToWithdraw));
+        }
+
+        #[ink::test]
+        fn admin_controls_reject_other_callers() {
+            let (mut lsd, a) = fresh();
+            set_caller(a.bob);
+            set_value(100);
+            assert_eq!(lsd.add_rewards(), Err(Error::Unauthorized));
+            assert_eq!(lsd.slash(10), Err(Error::Unauthorized));
+            assert_eq!(lsd.update_exchange_rate(), Err(Error::Unauthorized));
+            set_caller(a.alice);
+            assert_eq!(lsd.update_exchange_rate(), Ok(()));
+        }
+
+        #[ink::test]
+        fn admin_add_rewards_and_slash_validate_amounts() {
+            let (mut lsd, a) = fresh();
+            set_caller(a.bob);
+            set_value(1_000);
+            lsd.stake().unwrap();
+            set_caller(a.alice);
+            set_value(0);
+            assert_eq!(lsd.add_rewards(), Err(Error::ZeroAmount));
+            assert_eq!(lsd.slash(0), Err(Error::ZeroAmount));
+            assert_eq!(lsd.slash(250), Ok(()));
+            assert_eq!(lsd.total_staked(), 750);
+            assert_eq!(lsd.total_shares(), 1_000);
+            assert_eq!(lsd.get_exchange_rate(), (750, 1_000));
+            // Slashing more than is staked saturates at zero.
+            assert_eq!(lsd.slash(10_000), Ok(()));
+            assert_eq!(lsd.total_staked(), 0);
+        }
+    }
 }
