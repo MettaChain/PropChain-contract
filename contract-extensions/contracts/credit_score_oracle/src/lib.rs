@@ -111,4 +111,106 @@ mod credit_score_oracle {
             assert!(o.get_score(a.bob).unwrap().0 < 800);
         }
     }
+
+    #[cfg(test)]
+    mod strengthened_tests {
+        use super::*;
+
+        fn accts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> {
+            ink::env::test::default_accounts::<ink::env::DefaultEnvironment>()
+        }
+        fn caller(c: AccountId) {
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c);
+        }
+        fn block(b: u32) {
+            ink::env::test::set_block_number::<ink::env::DefaultEnvironment>(b);
+        }
+
+        #[ink::test]
+        fn score_above_1000_is_rejected_and_1000_is_accepted() {
+            let a = accts();
+            caller(a.alice);
+            block(1);
+            let mut o = CreditScoreOracle::new(vec![a.alice]);
+            assert_eq!(o.submit_score(a.bob, 1001, Hash::from([1u8; 32])), Err(Error::InvalidScore));
+            assert!(o.get_score(a.bob).is_none());
+            assert!(o.submit_score(a.bob, 1000, Hash::from([1u8; 32])).is_ok());
+            assert_eq!(o.get_score(a.bob).unwrap().0, 1000);
+            assert!(o.submit_score(a.bob, 0, Hash::from([1u8; 32])).is_ok());
+            assert_eq!(o.get_score(a.bob).unwrap().0, 0);
+        }
+
+        #[ink::test]
+        fn only_scorekeepers_can_submit() {
+            let a = accts();
+            caller(a.alice);
+            block(1);
+            let mut o = CreditScoreOracle::new(vec![a.alice]);
+            caller(a.charlie);
+            assert_eq!(o.submit_score(a.bob, 500, Hash::from([2u8; 32])), Err(Error::Unauthorized));
+            assert!(o.get_score(a.bob).is_none());
+            assert!(o.get_score_components(a.bob).is_none());
+        }
+
+        #[ink::test]
+        fn admin_manages_scorekeepers_and_others_cannot() {
+            let a = accts();
+            caller(a.alice);
+            block(1);
+            let mut o = CreditScoreOracle::new(vec![]);
+            assert!(!o.is_scorekeeper(a.bob));
+            o.set_scorekeeper(a.bob, true).unwrap();
+            assert!(o.is_scorekeeper(a.bob));
+            caller(a.bob);
+            assert!(o.submit_score(a.charlie, 300, Hash::from([3u8; 32])).is_ok());
+            assert_eq!(o.set_scorekeeper(a.charlie, true), Err(Error::Unauthorized));
+            assert_eq!(o.set_stale_blocks(5), Err(Error::Unauthorized));
+            caller(a.alice);
+            o.set_scorekeeper(a.bob, false).unwrap();
+            caller(a.bob);
+            assert_eq!(o.submit_score(a.charlie, 300, Hash::from([3u8; 32])), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn stale_penalty_starts_only_after_the_stale_window() {
+            let a = accts();
+            caller(a.alice);
+            block(10);
+            let mut o = CreditScoreOracle::new(vec![a.alice]);
+            o.set_stale_blocks(100).unwrap();
+            o.submit_score(a.bob, 800, Hash::from([4u8; 32])).unwrap();
+            // age == stale_blocks: not yet stale.
+            block(110);
+            assert_eq!(o.get_score(a.bob).unwrap().0, 800);
+            // 50 blocks past the window: penalty of 5.
+            block(160);
+            assert_eq!(o.get_score(a.bob).unwrap().0, 795);
+        }
+
+        #[ink::test]
+        fn stale_penalty_never_drives_the_score_below_zero() {
+            let a = accts();
+            caller(a.alice);
+            block(1);
+            let mut o = CreditScoreOracle::new(vec![a.alice]);
+            o.set_stale_blocks(0).unwrap();
+            o.submit_score(a.bob, 10, Hash::from([5u8; 32])).unwrap();
+            block(100_000);
+            assert_eq!(o.get_score(a.bob).unwrap().0, 0);
+        }
+
+        #[ink::test]
+        fn resubmission_overwrites_score_and_timestamp() {
+            let a = accts();
+            caller(a.alice);
+            block(5);
+            let mut o = CreditScoreOracle::new(vec![a.alice]);
+            o.submit_score(a.bob, 400, Hash::from([6u8; 32])).unwrap();
+            assert_eq!(o.get_score(a.bob), Some((400, 5)));
+            block(9);
+            o.submit_score(a.bob, 600, Hash::from([6u8; 32])).unwrap();
+            assert_eq!(o.get_score(a.bob), Some((600, 9)));
+            assert!(o.get_score(a.charlie).is_none());
+        }
+    }
 }
