@@ -842,3 +842,6 @@ pub mod milestone_crowdfunding {
         }
     }
 }
+
+#[cfg(test)]
+mod extra_tests;
