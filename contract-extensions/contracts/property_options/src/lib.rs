@@ -5,7 +5,7 @@ mod property_options {
     use ink::storage::Mapping;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo, ink::storage::traits::StorageLayout))]
     pub enum OptionType { Call, Put }
 
     #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
@@ -175,6 +175,102 @@ mod property_options {
             let id = c.write_option(OptionType::Call, 10, 1, 5, 50).unwrap();
             set_block(10);
             c.expire_unexercised(id).unwrap();
+        }
+
+        /// Alice writes a call (strike 10, amount 1, premium 50) expiring at block 5.
+        fn written_call() -> (PropertyOptions, u64) {
+            let a = accounts();
+            set_caller(a.alice);
+            set_block(1);
+            let mut c = PropertyOptions::new();
+            set_value(100);
+            let id = c.write_option(OptionType::Call, 10, 1, 5, 50).unwrap();
+            (c, id)
+        }
+
+        fn buy_as_bob(c: &mut PropertyOptions, id: u64) {
+            set_caller(accounts().bob);
+            set_value(50);
+            c.buy_option(id).unwrap();
+        }
+
+        #[ink::test]
+        fn put_can_be_bought_and_exercised_at_expiry() {
+            let a = accounts();
+            set_caller(a.alice);
+            set_block(1);
+            let mut c = PropertyOptions::new();
+            set_value(100);
+            let id = c.write_option(OptionType::Put, 10, 10, 5, 50).unwrap();
+            buy_as_bob(&mut c, id);
+            set_block(5);
+            set_value(0);
+
+            assert_eq!(c.exercise(id), Ok(100));
+            let option = c.get_option(id).unwrap();
+            assert_eq!(option.buyer, Some(a.bob));
+            assert!(option.exercised);
+        }
+
+        #[ink::test]
+        fn under_collateralised_writes_are_rejected() {
+            set_caller(accounts().alice);
+            let mut c = PropertyOptions::new();
+            set_value(99);
+            assert_eq!(
+                c.write_option(OptionType::Put, 10, 10, 5, 50),
+                Err(Error::WrongPrice)
+            );
+            assert_eq!(
+                c.write_option(OptionType::Call, 10, 100, 5, 50),
+                Err(Error::WrongPrice)
+            );
+            assert_eq!(c.get_option(1), None);
+        }
+
+        #[ink::test]
+        fn invalid_purchases_are_rejected() {
+            let (mut c, id) = written_call();
+            set_caller(accounts().bob);
+            set_value(50);
+            assert_eq!(c.buy_option(99), Err(Error::NotFound));
+            set_value(49);
+            assert_eq!(c.buy_option(id), Err(Error::WrongPrice));
+            set_block(5);
+            set_value(50);
+            assert_eq!(c.buy_option(id), Err(Error::Expired));
+            set_block(1);
+            assert_eq!(c.buy_option(id), Ok(()));
+            assert_eq!(c.buy_option(id), Err(Error::AlreadyHandled));
+        }
+
+        #[ink::test]
+        fn only_the_buyer_can_exercise_and_only_at_expiry() {
+            let a = accounts();
+            let (mut c, id) = written_call();
+            assert_eq!(c.exercise(id), Err(Error::Unauthorized));
+            buy_as_bob(&mut c, id);
+
+            set_caller(a.charlie);
+            assert_eq!(c.exercise(id), Err(Error::Unauthorized));
+            set_caller(a.bob);
+            assert_eq!(c.exercise(id), Err(Error::NotExpired));
+            set_block(6);
+            assert_eq!(c.exercise(id), Err(Error::Expired));
+        }
+
+        #[ink::test]
+        fn only_the_writer_can_reclaim_collateral_once_after_expiry() {
+            let a = accounts();
+            let (mut c, id) = written_call();
+            set_block(5);
+            assert_eq!(c.expire_unexercised(id), Err(Error::NotExpired));
+            set_block(6);
+            set_caller(a.bob);
+            assert_eq!(c.expire_unexercised(id), Err(Error::Unauthorized));
+            set_caller(a.alice);
+            assert_eq!(c.expire_unexercised(id), Ok(()));
+            assert_eq!(c.expire_unexercised(id), Err(Error::AlreadyHandled));
         }
     }
 }
