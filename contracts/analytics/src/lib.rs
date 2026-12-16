@@ -11,6 +11,9 @@ use ink::prelude::vec::Vec;
 /// that was never compiled or tested).
 pub mod staking_dashboard;
 
+#[cfg(test)]
+mod coverage_tests;
+
 #[ink::contract]
 pub mod propchain_analytics {
     use super::*;
