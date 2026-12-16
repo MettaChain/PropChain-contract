@@ -149,5 +149,71 @@ mod property_lease {
             set_value(1000); c.pay_rent(id).unwrap();
             assert_eq!(c.get_lease(id).unwrap().periods_paid, 1);
         }
+
+        /// Alice (landlord) leases to Bob: rent 1000, deposit 500, 1000 blocks.
+        fn leased() -> (PropertyLease, u64) {
+            let a = accounts();
+            set_caller(a.alice);
+            set_block(1);
+            let mut c = PropertyLease::new();
+            let id = c.create_lease(1, a.bob, 1000, 500, 1000, 500).unwrap();
+            (c, id)
+        }
+
+        #[ink::test]
+        fn only_the_tenant_can_pay_and_amounts_are_checked() {
+            let a = accounts();
+            let (mut c, id) = leased();
+            set_value(1000);
+            set_caller(a.charlie);
+            assert_eq!(c.pay_deposit(id), Err(Error::Unauthorized));
+            assert_eq!(c.pay_rent(id), Err(Error::Unauthorized));
+
+            set_caller(a.bob);
+            set_value(499);
+            assert_eq!(c.pay_deposit(id), Err(Error::RentTooLow));
+            assert_eq!(c.pay_rent(id), Err(Error::RentTooLow));
+            set_value(500);
+            assert_eq!(c.pay_deposit(id), Ok(()));
+            assert_eq!(c.pay_deposit(id), Err(Error::DepositAlreadyPaid));
+            assert_eq!(c.get_lease(id).unwrap().periods_paid, 0);
+        }
+
+        #[ink::test]
+        fn termination_is_limited_to_the_parties_and_stops_rent() {
+            let a = accounts();
+            let (mut c, id) = leased();
+            set_caller(a.charlie);
+            assert_eq!(c.terminate_lease(id, a.charlie), Err(Error::Unauthorized));
+            assert!(c.get_lease(id).unwrap().active);
+
+            set_caller(a.bob);
+            assert_eq!(c.terminate_lease(id, a.bob), Ok(()));
+            assert!(!c.get_lease(id).unwrap().active);
+            set_value(1000);
+            assert_eq!(c.pay_rent(id), Err(Error::LeaseEnded));
+        }
+
+        #[ink::test]
+        fn unpaid_rent_is_reported_to_the_landlord_only() {
+            let a = accounts();
+            let (mut c, id) = leased();
+            set_block(250);
+            assert_eq!(c.claim_unpaid_rent(id), Ok(3000));
+            set_caller(a.bob);
+            assert_eq!(c.claim_unpaid_rent(id), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn unknown_leases_and_expiry() {
+            let (mut c, id) = leased();
+            assert_eq!(c.pay_rent(99), Err(Error::NotFound));
+            assert_eq!(c.get_lease(99), None);
+            assert!(!c.is_expired(99));
+            set_block(1001);
+            assert!(!c.is_expired(id));
+            set_block(1002);
+            assert!(c.is_expired(id));
+        }
     }
 }
