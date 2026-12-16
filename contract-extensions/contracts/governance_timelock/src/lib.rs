@@ -131,4 +131,85 @@ mod governance_timelock {
             assert!(tl.execute(a.bob, 0, vec![1,2,3], 20).is_ok());
         }
     }
+
+    #[cfg(test)]
+    mod coverage_extra_tests {
+        use super::*;
+        fn accounts() -> ink::env::test::DefaultAccounts<ink::env::DefaultEnvironment> { ink::env::test::default_accounts::<ink::env::DefaultEnvironment>() }
+        fn set_caller(c: AccountId) { ink::env::test::set_caller::<ink::env::DefaultEnvironment>(c); }
+        fn set_block(b: BlockNumber) { ink::env::test::set_block_number::<ink::env::DefaultEnvironment>(b); }
+
+        #[ink::test]
+        fn constructor_state_and_grace_period() {
+            let a = accounts(); set_caller(a.alice);
+            let tl = GovernanceTimelock::new(10, a.bob);
+            assert_eq!(tl.get_queue_state(), (0, 10, 20));
+            assert_eq!(tl.timelock_delay(), 10);
+            assert_eq!(tl.admin(), a.bob);
+        }
+
+        #[ink::test]
+        fn queue_requires_admin() {
+            let a = accounts(); set_caller(a.alice);
+            let mut tl = GovernanceTimelock::new(10, a.alice);
+            set_caller(a.bob);
+            assert_eq!(tl.queue(a.charlie, 0, vec![1], 50), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn queue_enforces_minimum_delay() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut tl = GovernanceTimelock::new(10, a.alice);
+            tl.queue(a.bob, 0, vec![1], 0).unwrap();
+            assert!(tl.is_queued(a.bob, 0, vec![1], 11));
+            assert!(!tl.is_queued(a.bob, 0, vec![1], 0));
+            assert_eq!(tl.get_queue_state().0, 1);
+        }
+
+        #[ink::test]
+        fn execute_before_eta_is_too_early() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut tl = GovernanceTimelock::new(10, a.alice);
+            tl.queue(a.bob, 0, vec![1], 20).unwrap();
+            set_block(5);
+            assert_eq!(tl.execute(a.bob, 0, vec![1], 20), Err(Error::TooEarly));
+        }
+
+        #[ink::test]
+        fn execute_after_grace_period_is_expired() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut tl = GovernanceTimelock::new(10, a.alice);
+            tl.queue(a.bob, 0, vec![1], 20).unwrap();
+            set_block(41);
+            assert_eq!(tl.execute(a.bob, 0, vec![1], 20), Err(Error::Expired));
+        }
+
+        #[ink::test]
+        fn execute_unknown_or_twice_fails() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut tl = GovernanceTimelock::new(10, a.alice);
+            assert_eq!(tl.execute(a.bob, 0, vec![9], 20), Err(Error::NotQueued));
+            tl.queue(a.bob, 0, vec![1], 20).unwrap();
+            set_block(25);
+            assert_eq!(tl.execute(a.bob, 0, vec![1], 20), Ok(()));
+            assert!(!tl.is_queued(a.bob, 0, vec![1], 20));
+            assert_eq!(tl.execute(a.bob, 0, vec![1], 20), Err(Error::AlreadyDone));
+        }
+
+        #[ink::test]
+        fn cancel_flow_and_authorization() {
+            let a = accounts(); set_caller(a.alice); set_block(1);
+            let mut tl = GovernanceTimelock::new(10, a.alice);
+            tl.queue(a.bob, 0, vec![1], 20).unwrap();
+            set_caller(a.bob);
+            assert_eq!(tl.cancel(a.bob, 0, vec![1], 20), Err(Error::Unauthorized));
+            set_caller(a.alice);
+            assert_eq!(tl.cancel(a.bob, 0, vec![2], 20), Err(Error::NotQueued));
+            assert_eq!(tl.cancel(a.bob, 0, vec![1], 20), Ok(()));
+            assert!(!tl.is_queued(a.bob, 0, vec![1], 20));
+            assert_eq!(tl.cancel(a.bob, 0, vec![1], 20), Err(Error::AlreadyDone));
+            set_block(25);
+            assert_eq!(tl.execute(a.bob, 0, vec![1], 20), Err(Error::AlreadyDone));
+        }
+    }
 }
