@@ -4103,6 +4103,9 @@ mod bridge {
 
     #[cfg(test)]
     include!("tests.rs");
+
+    #[cfg(test)]
+    include!("coverage_tests.rs");
 }
 
 pub mod audit_log_bounded;
