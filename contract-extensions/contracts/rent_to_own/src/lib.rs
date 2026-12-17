@@ -92,4 +92,48 @@ mod rent_to_own {
             assert_eq!(c.record_payment(1), Err(Error::AlreadyOwned));
         }
     }
+
+    #[cfg(test)]
+    mod baseline_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        #[ink::test]
+        fn a_partial_payment_reduces_the_balance_without_transferring() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = RentToOwn::new(a.bob, 100);
+            assert_eq!(c.record_payment(30), Ok(()));
+            assert_eq!(c.remaining(), 70);
+            assert!(!c.is_owned());
+            assert_eq!(c.owner(), a.alice);
+        }
+
+        #[ink::test]
+        fn overpaying_the_remainder_is_rejected() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = RentToOwn::new(a.bob, 100);
+            c.record_payment(90).unwrap();
+            assert_eq!(c.record_payment(11), Err(Error::InvalidTerms));
+            assert_eq!(c.remaining(), 10);
+        }
+
+        #[ink::test]
+        fn a_zero_price_agreement_can_never_be_paid_or_owned() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = RentToOwn::new(a.bob, 0);
+            assert!(!c.is_owned());
+            assert_eq!(c.record_payment(1), Err(Error::InvalidTerms));
+        }
+    }
 }

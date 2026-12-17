@@ -2230,4 +2230,60 @@ pub mod fractional {
             );
         }
     }
+
+    #[cfg(test)]
+    mod baseline_share_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        #[ink::test]
+        fn a_holder_can_list_and_cancel() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = Fractional::new();
+            c.mint_shares(a.bob, 1, 100);
+            caller(a.bob);
+            assert_eq!(c.list_shares_for_sale(1, 40, 5, None), Ok(()));
+            assert_eq!(c.get_last_price(1), Some(5));
+            assert_eq!(c.cancel_listing(1), Ok(()));
+            assert_eq!(c.cancel_listing(1), Err(FractionalError::ListingNotFound));
+        }
+
+        #[ink::test]
+        fn listing_requires_enough_shares() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = Fractional::new();
+            c.mint_shares(a.bob, 1, 10);
+            caller(a.bob);
+            assert_eq!(
+                c.list_shares_for_sale(1, 0, 5, None),
+                Err(FractionalError::ZeroAmount)
+            );
+            assert_eq!(
+                c.list_shares_for_sale(1, 11, 5, None),
+                Err(FractionalError::InsufficientShares)
+            );
+        }
+
+        #[ink::test]
+        fn redeeming_more_than_held_is_rejected() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = Fractional::new();
+            c.mint_shares(a.bob, 1, 10);
+            caller(a.bob);
+            assert_eq!(c.redeem_shares(1, 0), Err(FractionalError::ZeroAmount));
+            assert_eq!(c.redeem_shares(1, 11), Err(FractionalError::InsufficientShares));
+            assert_eq!(c.balance_of(a.bob, 1), 10);
+        }
+    }
 }
