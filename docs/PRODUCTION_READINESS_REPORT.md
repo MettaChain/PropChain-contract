@@ -22,7 +22,7 @@ A release is ready when every gate has recorded evidence for the exact commit be
 
 ## Known blockers to check
 
-- `release_escrow` appears to reject every call ([details](Events_Schema_Documentation.md#escrow) and the registry source): gate 3 or 11 must demonstrate a successful release.
+- `release_escrow` appears to reject every call (it calls `transfer_property` with the buyer as both caller and recipient, which is rejected): gate 3 or 11 must demonstrate a successful release.
 - `scripts/e2e-test.sh` is a placeholder and satisfies no gate.
 
 ## Sign-off
