@@ -1778,6 +1778,12 @@ pub mod propchain_contracts {
         }
 
         /// Changes the admin account (only callable by current admin)
+        ///
+        /// Replaces the admin. Caller needs the admin permission or the `Admin` role.
+        ///
+        /// # Errors
+        /// - `ZeroAddress` for a zero `new_admin`.
+        /// - `Unauthorized` otherwise; the attempt is written to the audit trail.
         #[ink(message)]
         pub fn change_admin(&mut self, new_admin: AccountId) -> Result<(), Error> {
             Self::ensure_not_zero_address(new_admin)?;
@@ -1987,6 +1993,16 @@ pub mod propchain_contracts {
         // --- Pause/Resume Functionality ---
 
         /// Pauses the contract. Can be called by admin or pause guardians.
+        ///
+        /// Caller must hold `Admin` or be a pause guardian. With `duration_seconds`,
+        /// `try_auto_resume` may lift the pause once that time has passed; until
+        /// someone calls it the contract stays paused.
+        ///
+        /// # Errors
+        /// - `NotAuthorizedToPause` for other callers.
+        /// - `AlreadyPaused` if a pause is active.
+        /// - `ValueOutOfBounds` for a duration outside the allowed range.
+        /// - A string-length error if `reason` is too long.
         #[ink(message)]
         pub fn pause_contract(
             &mut self,
@@ -2054,6 +2070,12 @@ pub mod propchain_contracts {
 
         /// Emergency pause - can be called by admin, PauseGuardian role, or pause_guardians mapping.
         /// Logs an EmergencyAction audit event before pausing with no auto-resume.
+        ///
+        /// Records an `EmergencyAction` audit event, then calls `pause_contract` with no
+        /// auto-resume.
+        ///
+        /// # Errors
+        /// - Those of `pause_contract`.
         #[ink(message)]
         pub fn emergency_pause(&mut self, reason: String) -> Result<(), Error> {
             let caller = self.env().caller();
@@ -2114,6 +2136,12 @@ pub mod propchain_contracts {
         }
 
         /// Provide a mechanism to try auto-resume if time passed
+        ///
+        /// Callable by anyone.
+        ///
+        /// # Errors
+        /// - `NotPaused` if not paused.
+        /// - `ContractPaused` if there is no auto-resume time or it has not been reached.
         #[ink(message)]
         pub fn try_auto_resume(&mut self) -> Result<(), Error> {
             if !self.pause_info.paused {
@@ -2136,6 +2164,12 @@ pub mod propchain_contracts {
         }
 
         /// Request to resume the contract. Requires multi-sig approval.
+        ///
+        /// Admin or pause guardian. The request counts as the first approval, and the
+        /// contract resumes at once if one approval is enough.
+        ///
+        /// # Errors
+        /// - `Unauthorized`, `NotPaused`, `ResumeRequestAlreadyActive`.
         #[ink(message)]
         pub fn request_resume(&mut self) -> Result<(), Error> {
             let caller = self.env().caller();
@@ -2175,6 +2209,11 @@ pub mod propchain_contracts {
         }
 
         /// Approve the pending resume request
+        ///
+        /// Admin or pause guardian; resumes once the required approvals are reached.
+        ///
+        /// # Errors
+        /// - `Unauthorized`, `ResumeRequestNotFound`, `AlreadyApproved`.
         #[ink(message)]
         pub fn approve_resume(&mut self) -> Result<(), Error> {
             let caller = self.env().caller();
@@ -2234,6 +2273,11 @@ pub mod propchain_contracts {
         }
 
         /// Manage pause guardians
+        ///
+        /// Adds or removes a pause guardian. Admin only.
+        ///
+        /// # Errors
+        /// - `ZeroAddress`, `Unauthorized`.
         #[ink(message)]
         pub fn set_pause_guardian(
             &mut self,
@@ -2271,6 +2315,8 @@ pub mod propchain_contracts {
         }
 
         /// Get pause state
+        ///
+        /// Read-only; callable by anyone and never fails.
         #[ink(message)]
         pub fn get_pause_state(&self) -> PauseInfo {
             self.pause_info.clone()
@@ -3082,6 +3128,17 @@ pub mod propchain_contracts {
 
         /// Creates a new escrow for property transfer
         /// Seller creates escrow and specifies the buyer
+        ///
+        /// # Authorization
+        /// Only the current property owner, who becomes the seller.
+        ///
+        /// # Invariants
+        /// The call records `amount` but holds no funds: the message is not payable.
+        /// Escrow ids start at 1 and `released` starts as `false`.
+        ///
+        /// # Errors
+        /// - `ContractPaused`, `ZeroAddress`, `ValueOutOfBounds` (zero amount),
+        /// - `PropertyNotFound`, `Unauthorized` (caller is not the owner).
         #[ink(message)]
         pub fn create_escrow(
             &mut self,
@@ -3153,6 +3210,21 @@ pub mod propchain_contracts {
         }
 
         /// Releases escrow funds and transfers property
+        ///
+        /// # Authorization
+        /// Only the recorded buyer.
+        ///
+        /// # State
+        /// Open (`released == false`) to closed.
+        ///
+        /// # Known limitation
+        /// The property is moved by calling `transfer_property(id, buyer)` with the buyer
+        /// as caller, and that rejects transfers to the caller. From the code, this
+        /// message therefore appears to always fail with `SelfTransferNotAllowed`.
+        ///
+        /// # Errors
+        /// - `ContractPaused`, `EscrowNotFound`, `EscrowAlreadyReleased`, `Unauthorized`,
+        /// - or any error from `transfer_property`.
         #[ink(message)]
         pub fn release_escrow(&mut self, escrow_id: u64) -> Result<(), Error> {
             self.ensure_not_paused()?;
@@ -3208,6 +3280,17 @@ pub mod propchain_contracts {
         }
 
         /// Refunds escrow funds
+        ///
+        /// # Authorization
+        /// Only the recorded seller.
+        ///
+        /// # State
+        /// Open to closed. A refund also sets `released`, so that flag means "closed";
+        /// use the `EscrowReleased` and `EscrowRefunded` events to tell them apart.
+        /// No funds move.
+        ///
+        /// # Errors
+        /// - `ContractPaused`, `EscrowNotFound`, `EscrowAlreadyReleased`, `Unauthorized`.
         #[ink(message)]
         pub fn refund_escrow(&mut self, escrow_id: u64) -> Result<(), Error> {
             self.ensure_not_paused()?;
@@ -3260,6 +3343,8 @@ pub mod propchain_contracts {
         }
 
         /// Gets escrow information
+        ///
+        /// Returns `None` for an unknown id.
         #[ink(message)]
         pub fn get_escrow(&self, escrow_id: u64) -> Option<EscrowInfo> {
             self.escrows.get(escrow_id)
@@ -3699,6 +3784,11 @@ pub mod propchain_contracts {
         // ============================================================================
 
         /// Adds or removes a badge verifier (admin only)
+        ///
+        /// Grants or removes badge-verifier rights. Admin only.
+        ///
+        /// # Errors
+        /// - `ZeroAddress`, `Unauthorized`.
         #[ink(message)]
         pub fn set_verifier(&mut self, verifier: AccountId, authorized: bool) -> Result<(), Error> {
             Self::ensure_not_zero_address(verifier)?;
@@ -3726,12 +3816,20 @@ pub mod propchain_contracts {
         }
 
         /// Checks if an account is an authorized verifier
+        ///
+        /// Returns `false` for unknown accounts.
         #[ink(message)]
         pub fn is_verifier(&self, account: AccountId) -> bool {
             self.badge_verifiers.get(account).unwrap_or(false)
         }
 
         /// Issues a badge to a property (verifier only)
+        ///
+        /// Caller must be a verifier or the admin. A revoked badge may be issued again.
+        ///
+        /// # Errors
+        /// - `ContractPaused`, `NotVerifier`, `PropertyNotFound`, `BadgeAlreadyIssued`,
+        /// - `ValueOutOfBounds` (expiry not in the future), or a URL validation error.
         #[ink(message)]
         pub fn issue_badge(
             &mut self,
@@ -3807,6 +3905,12 @@ pub mod propchain_contracts {
         }
 
         /// Revokes a badge from a property (verifier or admin only)
+        ///
+        /// Caller must be a verifier or the admin.
+        ///
+        /// # Errors
+        /// - `ContractPaused`, `NotVerifier`,
+        /// - `BadgeNotFound` (missing or already revoked), or a string-length error.
         #[ink(message)]
         pub fn revoke_badge(
             &mut self,
