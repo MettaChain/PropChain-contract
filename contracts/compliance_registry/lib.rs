@@ -12,6 +12,41 @@ use propchain_traits::{ComplianceChecker, *};
 #[cfg(test)]
 mod coverage_tests;
 
+/// Compliance decision registry.
+///
+/// # Decision model
+///
+/// [`is_compliant`](compliance_registry::ComplianceRegistry::is_compliant) is a
+/// yes/no answer computed from the stored record at call time. All of these must hold:
+///
+/// - a record exists and its status is `Verified`
+/// - `expiry_timestamp` is strictly in the future
+/// - the risk level is not `Prohibited`
+/// - both `aml_checked` and `sanctions_checked` are set
+/// - GDPR consent is `Given`
+/// - the data-retention deadline has not passed
+/// - any tax status on file has no outstanding tax, has reporting submitted and
+///   legal documents verified, and its clearance has not expired (no tax status
+///   on file counts as compliant)
+///
+/// `check_transaction_compliance` first requires `is_compliant`, then requires
+/// rules for the account's jurisdiction (`JurisdictionNotSupported` otherwise).
+///
+/// # Who can write
+///
+/// The owner manages verifiers, tax modules, the sanctions list and the ZK
+/// contract address. Verifiers submit and revoke verifications and record AML and
+/// sanctions results. An account, or a verifier, may update its GDPR consent.
+///
+/// # Integration points
+///
+/// The registry implements `propchain_traits::ComplianceChecker`. The property
+/// registry in `contracts/lib` and `contracts/property-management` call
+/// `is_compliant` through `contract_ref!(ComplianceChecker)` once a registry
+/// address is configured. `enhanced_compliance_check` additionally looks at the ZK
+/// setting, but makes no cross-contract call to that address yet.
+///
+/// See `contracts/compliance_registry/README.md`.
 #[ink::contract]
 pub mod compliance_registry {
     use ink::prelude::vec::Vec;
@@ -1080,7 +1115,10 @@ pub mod compliance_registry {
             level.min(5) // Cap at 5
         }
 
-        /// Check if account is compliant (includes GDPR consent check)
+        /// Check if account is compliant (includes GDPR consent check).
+        ///
+        /// Never fails: an unknown account returns `false`. See the module-level
+        /// decision model for the full list of conditions.
         #[ink(message)]
         pub fn is_compliant(&self, account: AccountId) -> bool {
             match self.compliance_data.get(account) {
@@ -1099,7 +1137,10 @@ pub mod compliance_registry {
             }
         }
 
-        /// Require compliance (use this in property transfer functions)
+        /// Require compliance (use this in property transfer functions).
+        ///
+        /// Returns `Error::NotVerified` whichever condition failed; read
+        /// `get_compliance_data` to find out why.
         #[ink(message)]
         pub fn require_compliance(&self, account: AccountId) -> Result<()> {
             if !self.is_compliant(account) {
