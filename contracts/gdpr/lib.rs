@@ -823,4 +823,61 @@ pub mod gdpr_consent {
             assert!(policy.auto_delete);
         }
     }
+
+    #[cfg(test)]
+    mod baseline_guard_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        fn with_consent() -> (GdprConsent, u64) {
+            let a = accounts();
+            caller(a.alice);
+            test::set_block_timestamp::<DefaultEnvironment>(0);
+            let mut c = GdprConsent::new();
+            let id = c
+                .grant_consent(a.bob, ProcessingPurpose::Marketing, 1_000)
+                .expect("grant");
+            (c, id)
+        }
+
+        #[ink::test]
+        fn admin_expires_a_lapsed_consent() {
+            let (mut c, id) = with_consent();
+            assert_eq!(c.expire_consent(id), Err(Error::ConsentNotFound));
+            test::set_block_timestamp::<DefaultEnvironment>(1_000);
+            assert_eq!(c.expire_consent(id), Ok(()));
+            assert_eq!(c.get_consent(id).unwrap().status, ConsentStatus::Expired);
+        }
+
+        #[ink::test]
+        fn third_parties_cannot_withdraw_or_administer() {
+            let a = accounts();
+            let (mut c, id) = with_consent();
+            caller(a.charlie);
+            assert_eq!(c.withdraw_consent(id), Err(Error::NotAuthorized));
+            assert_eq!(c.expire_consent(id), Err(Error::NotAuthorized));
+            assert_eq!(
+                c.set_retention_policy(ProcessingPurpose::Marketing, 30, true),
+                Err(Error::NotAuthorized)
+            );
+            assert_eq!(c.fulfill_data_access(1), Err(Error::NotAuthorized));
+        }
+
+        #[ink::test]
+        fn unknown_and_repeated_operations_fail() {
+            let (mut c, id) = with_consent();
+            assert_eq!(c.withdraw_consent(99), Err(Error::ConsentNotFound));
+            assert_eq!(c.withdraw_consent(id), Ok(()));
+            assert_eq!(c.withdraw_consent(id), Err(Error::ConsentNotFound));
+            assert_eq!(c.fulfill_data_access(99), Err(Error::DataRequestNotFound));
+        }
+    }
 }

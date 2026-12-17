@@ -156,6 +156,62 @@ mod english_auction {
             assert_eq!(auction.end_auction(), Err(Error::ReserveNotMet));
         }
     }
+
+    #[cfg(test)]
+    mod baseline_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        fn auction() -> EnglishAuction {
+            let a = accounts();
+            caller(a.alice);
+            test::set_block_number::<DefaultEnvironment>(1);
+            EnglishAuction::new(a.alice, 100, 10, 5)
+        }
+
+        #[ink::test]
+        fn an_opening_bid_at_the_minimum_leads() {
+            let a = accounts();
+            let mut c = auction();
+            caller(a.bob);
+            test::set_value_transferred::<DefaultEnvironment>(100);
+            assert_eq!(c.bid(), Ok(()));
+            assert_eq!(c.get_highest_bid(), (Some(a.bob), 100));
+            assert_eq!(c.get_bid(a.charlie), None);
+            assert!(c.is_active());
+        }
+
+        #[ink::test]
+        fn a_cancelled_auction_cannot_be_cancelled_or_settled() {
+            let mut c = auction();
+            assert_eq!(c.cancel_auction(), Ok(()));
+            assert!(!c.is_active());
+            assert_eq!(c.cancel_auction(), Err(Error::AlreadyCancelled));
+            test::set_block_number::<DefaultEnvironment>(10);
+            assert_eq!(c.end_auction(), Err(Error::AlreadyCancelled));
+        }
+
+        #[ink::test]
+        fn a_settled_auction_cannot_be_cancelled() {
+            let a = accounts();
+            let mut c = auction();
+            caller(a.bob);
+            test::set_value_transferred::<DefaultEnvironment>(100);
+            c.bid().unwrap();
+            test::set_block_number::<DefaultEnvironment>(10);
+            caller(a.alice);
+            assert_eq!(c.end_auction(), Ok(()));
+            assert_eq!(c.cancel_auction(), Err(Error::AlreadyEnded));
+        }
+    }
 }
 
 #[cfg(test)]
