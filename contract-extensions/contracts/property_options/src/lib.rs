@@ -273,4 +273,40 @@ mod property_options {
             assert_eq!(c.expire_unexercised(id), Err(Error::AlreadyHandled));
         }
     }
+
+    #[cfg(test)]
+    mod baseline_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        #[ink::test]
+        fn written_options_get_sequential_ids_and_keep_their_terms() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = PropertyOptions::new();
+            test::set_value_transferred::<DefaultEnvironment>(100);
+            assert_eq!(c.write_option(OptionType::Call, 10, 1, 5, 50), Ok(1));
+            assert_eq!(c.write_option(OptionType::Put, 10, 2, 6, 20), Ok(2));
+            let put = c.get_option(2).unwrap();
+            assert_eq!(put.writer, a.alice);
+            assert_eq!(put.buyer, None);
+            assert_eq!((put.strike_price, put.amount, put.expiry_block), (10, 2, 6));
+        }
+
+        #[ink::test]
+        fn unknown_options_cannot_be_exercised_or_expired() {
+            let mut c = PropertyOptions::new();
+            assert_eq!(c.exercise(7), Err(Error::NotFound));
+            assert_eq!(c.expire_unexercised(7), Err(Error::NotFound));
+            assert_eq!(c.get_option(7), None);
+        }
+    }
 }

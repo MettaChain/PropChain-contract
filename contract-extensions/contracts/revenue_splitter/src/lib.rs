@@ -143,4 +143,56 @@ mod revenue_splitter {
             assert_eq!(s.get_payees().len(), 1);
         }
     }
+
+    #[cfg(test)]
+    mod baseline_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        fn splitter() -> RevenueSplitter {
+            let a = accounts();
+            caller(a.alice);
+            RevenueSplitter::new(vec![(a.bob, 6_000), (a.charlie, 3_000)])
+        }
+
+        #[ink::test]
+        fn admin_completes_and_then_edits_the_split() {
+            let a = accounts();
+            let mut s = splitter();
+            assert!(!s.is_valid_distribution());
+            assert_eq!(s.add_payee(a.django, 1_000), Ok(()));
+            assert!(s.is_valid_distribution());
+            assert_eq!(s.update_share(a.bob, 5_000), Ok(()));
+            assert_eq!(s.total_shares_bps(), 9_000);
+        }
+
+        #[ink::test]
+        fn non_admin_cannot_change_payees() {
+            let a = accounts();
+            let mut s = splitter();
+            caller(a.bob);
+            assert_eq!(s.add_payee(a.django, 1_000), Err(Error::Unauthorized));
+            assert_eq!(s.remove_payee(a.charlie), Err(Error::Unauthorized));
+            assert_eq!(s.update_share(a.bob, 10_000), Err(Error::Unauthorized));
+            assert_eq!(s.total_shares_bps(), 9_000);
+        }
+
+        #[ink::test]
+        fn invalid_payee_changes_and_totals_are_rejected() {
+            let a = accounts();
+            let mut s = splitter();
+            assert_eq!(s.add_payee(a.bob, 100), Err(Error::PayeeExists));
+            assert_eq!(s.remove_payee(a.eve), Err(Error::PayeeNotFound));
+            assert_eq!(s.update_share(a.eve, 100), Err(Error::PayeeNotFound));
+            assert_eq!(s.distribute(), Err(Error::InvalidShareTotal));
+        }
+    }
 }
