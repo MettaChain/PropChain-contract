@@ -571,4 +571,65 @@ pub mod multi_source_oracle {
             assert_eq!(o.set_staleness(10, 1), Err(Error::Unauthorized));
         }
     }
+
+    #[cfg(test)]
+    mod prismn_coverage_tests {
+        use super::*;
+        use ink::env::test;
+
+        fn setup() -> (MultiSourceOracle, test::DefaultAccounts<ink::env::DefaultEnvironment>) {
+            let accounts = test::default_accounts::<ink::env::DefaultEnvironment>();
+            test::set_caller::<ink::env::DefaultEnvironment>(accounts.alice);
+            test::set_block_number::<ink::env::DefaultEnvironment>(10);
+            (MultiSourceOracle::new(50, 1), accounts)
+        }
+
+        #[ink::test]
+        fn register_source_rejects_zero_weight_and_duplicates() {
+            let (mut o, a) = setup();
+            assert_eq!(o.register_source(a.bob, 0), Err(Error::InvalidWeight));
+            o.register_source(a.bob, 2).unwrap();
+            assert_eq!(o.register_source(a.bob, 2), Err(Error::SourceAlreadyRegistered));
+        }
+
+        #[ink::test]
+        fn non_admin_cannot_manage_sources_or_config() {
+            let (mut o, a) = setup();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.bob);
+            assert_eq!(o.register_source(a.charlie, 1), Err(Error::Unauthorized));
+            assert_eq!(o.remove_source(a.charlie), Err(Error::Unauthorized));
+            assert_eq!(o.set_staleness(10, 1), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn set_staleness_rejects_zero_values() {
+            let (mut o, _a) = setup();
+            assert_eq!(o.set_staleness(0, 1), Err(Error::InvalidConfig));
+            assert_eq!(o.set_staleness(1, 0), Err(Error::InvalidConfig));
+            assert_eq!(o.set_staleness(5, 2), Ok(()));
+        }
+
+        #[ink::test]
+        fn remove_unknown_source_fails() {
+            let (mut o, a) = setup();
+            assert_eq!(o.remove_source(a.bob), Err(Error::SourceNotFound));
+        }
+
+        #[ink::test]
+        fn unregistered_source_and_zero_price_are_rejected() {
+            let (mut o, a) = setup();
+            o.register_source(a.bob, 1).unwrap();
+            test::set_caller::<ink::env::DefaultEnvironment>(a.charlie);
+            assert_eq!(o.submit_price(1, 100, 0), Err(Error::Unauthorized));
+            test::set_caller::<ink::env::DefaultEnvironment>(a.bob);
+            assert_eq!(o.submit_price(1, 0, 0), Err(Error::InvalidPrice));
+        }
+
+        #[ink::test]
+        fn aggregate_is_none_without_submissions() {
+            let (o, _a) = setup();
+            assert_eq!(o.get_aggregated_price(1), None);
+            assert_eq!(o.get_last_aggregate(1), None);
+        }
+    }
 }
