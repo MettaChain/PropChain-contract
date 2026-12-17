@@ -6,6 +6,18 @@ This document provides complete, production-ready solutions and design specifica
 2. **Pin MSRV strictly via `package.rust-version`**
 3. **Wire `cliff.toml` changelog generation into release pipeline**
 
+## Status
+
+Checked against the repository. The sections below are **proposals**, not a description of what is in place.
+
+| # | Item | Status | Evidence | Next action |
+|---|------|--------|----------|-------------|
+| 1 | Windows CI for `load_test.ps1` | **Open** | No workflow uses a Windows runner or calls the script | File an issue. `quick` matches no test today, so choose a filter that does |
+| 2 | Pin MSRV with `rust-version` | **Open, needs a decision** | No `rust-version` in any manifest; `clippy.toml` says 1.70.0 while `rust-toolchain.toml` pins nightly | File an issue: decide the MSRV before adding it |
+| 3 | Changelog from `cliff.toml` | **Partly resolved** | [`release.yml`](.github/workflows/release.yml) publishes releases with GitHub's generated notes; `git-cliff` is not invoked | File an issue if `cliff.toml` output is still wanted |
+
+No tracking issues were created by this change. Do not copy the YAML below as is: the existing release workflow has different steps.
+
 ---
 
 ## Issue 1: Add Windows CI Matrix for `scripts/load_test.ps1`
