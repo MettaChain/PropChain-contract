@@ -5,27 +5,25 @@ PropChain Smart Contracts.
 
 ## Prerequisites
 
-| Tool | Minimum Version | Notes |
-|------|-----------------|-------|
-| Rust | 1.70 (stable) | Install via [rustup](https://rustup.rs/) |
-| cargo-contract | 4.x | `cargo install cargo-contract` |
-| Docker | 24.x | Required for local Substrate node |
+| Tool | Version | Source of truth |
+|------|---------|-----------------|
+| Rust | nightly | [`rust-toolchain.toml`](./rust-toolchain.toml) pins it, with `rustfmt` and `clippy` |
+| ink! | 5.0.0 | `ink` dependency in the Cargo manifests |
+| cargo-contract | 4.x | `cargo install cargo-contract --locked` |
+| Docker | 24.x | Only for the local node stack ([`docker-compose.yml`](./docker-compose.yml)) |
 | Git | 2.x | Version control |
 
 ### Rust Toolchain
 
+`rustup` selects the pinned nightly automatically inside this repository, even if your default is stable.
+
 ```bash
-# Install stable toolchain with required components
-rustup toolchain install stable
-rustup component add rustfmt clippy
-
-# Install nightly toolchain for macro formatting
-rustup toolchain install nightly
-rustup component add --toolchain nightly rustfmt
-
-# Add the WASM compilation target
+rustup show                                      # confirm the active toolchain
+rustup component add rust-src                    # needed by cargo-contract
 rustup target add wasm32-unknown-unknown
 ```
+
+CI is not uniform: the docs and release workflows install stable, while the clippy-config and nightly audit workflows use nightly.
 
 ## Clone & Build
 
@@ -125,7 +123,11 @@ the Rust plugin settings.
 |---------|-----|
 | `error: linker 'cc' not found` | `apt-get install build-essential` |
 | WASM target missing | `rustup target add wasm32-unknown-unknown` |
-| cargo-contract not found | `cargo install cargo-contract --force` |
+| cargo-contract not found | `cargo install cargo-contract --locked --force` |
+| `believes it's in a workspace when it's not` | The extension crate has no `[workspace]` table; add one to its `Cargo.toml` |
+| An extension's tests are skipped by `cargo test --workspace` | Run them with `--manifest-path`; see the [command matrix](./README.md#build-and-test-command-matrix) |
+| cargo-contract reports missing `rust-src` | `rustup component add rust-src` |
+| `wasm32-unknown-unknown` target errors after a toolchain update | Re-run `rustup target add wasm32-unknown-unknown` |
 | Docker node won't start | Check `docker-compose logs substrate-node` |
 
 ## Further Reading
