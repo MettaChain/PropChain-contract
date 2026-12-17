@@ -64,7 +64,8 @@ Escrow: `create_escrow` works for the owner, but see the limitation in [error ha
 | Command | What it covers |
 |---|---|
 | `cargo test -p propchain-tests` | Off-chain integration tests; no node needed |
-| `cargo test -p propchain-tests --features e2e-tests` | `ink_e2e` tests; need a contracts node |
+
+[`tests/integration_tests.rs`](../tests/integration_tests.rs) holds `ink_e2e` tests, but it is neither a target in `tests/Cargo.toml` nor included by `tests/lib.rs`, so Cargo does not run it.
 
 `scripts/e2e-test.sh` is a placeholder that exits successfully without testing anything.
 

@@ -8,7 +8,7 @@
 |---|---|---|
 | `quick` | `load_test_concurrent_registration_light` | **none** |
 | `standard` | `load_test_concurrent_registration` | **none** |
-| `stress` | `stress_test_` | `stress_test_many_registrations`, `stress_test_many_transfers` |
+| `stress` | `stress_test_` | **none** (see below) |
 | `endurance` | `endurance_test_` | **none** |
 | `scalability` | `scalability_test_memory_usage` | **none** |
 | `mixed` | `load_test_mixed_operations` | **none** |
@@ -20,14 +20,9 @@
 
 `--debug` drops `--release`; `--quiet` and `--verbose` change output.
 
-## What exists
+## Load tests that are not built
 
-```bash
-./scripts/load_test.sh stress
-./scripts/load_test.sh custom load_test_100_concurrent_stakers
-```
-
-The staking load tests live in [`tests/staking_load_tests.rs`](../tests/staking_load_tests.rs). Confirm it is a target of the test package (`tests/Cargo.toml`, `tests/lib.rs`) before relying on the filter: neither referred to it when this was written.
+`stress_test_many_registrations` and `stress_test_many_transfers` ([`performance_benchmarks.rs`](../tests/performance_benchmarks.rs)) and the `load_test_*` staking tests ([`staking_load_tests.rs`](../tests/staking_load_tests.rs)) exist as files, but neither file is a target in `tests/Cargo.toml` nor a module of `tests/lib.rs`. Cargo therefore does not compile them, and **none of the named commands currently runs a load test**. Adding the two files to `tests/lib.rs` or as `[[test]]` targets is the needed follow-up.
 
 The thresholds printed by `help` (success rate, latency, throughput) are targets in the help text; they apply only where a test asserts them.
 
