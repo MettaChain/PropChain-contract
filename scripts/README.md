@@ -20,7 +20,7 @@ Run scripts from the repository root. Read a script before running it against an
 | [`test.sh`](test.sh) | Unit and integration tests | Cargo | `--no-unit`, `--no-integration`, `--e2e`, `--coverage`, `--benchmarks`, `--gas` | `--benchmarks` may install `cargo-criterion` |
 | [`test.test.sh`](test.test.sh) | Smoke test of `test.sh` with a stub cargo | Bash | none | Compiles nothing |
 | [`e2e-test.sh`](e2e-test.sh) | **Placeholder**: parses options and exits successfully | Bash | `--network`, `--scenario` | Does not test anything; do not treat a pass as E2E evidence |
-| [`load_test.sh`](load_test.sh) | Load, stress and endurance tests | Cargo | `quick`, `standard`, `stress`, `endurance`, `scalability`, `mixed`, `rate`, `full`, `custom <pattern>`; `--debug` | `full` asks for confirmation and takes 30+ minutes |
+| [`load_test.sh`](load_test.sh) | Load, stress and endurance tests | Cargo | `quick`, `standard`, `stress`, `endurance`, `scalability`, `mixed`, `rate`, `full`, `custom <pattern>`; `--debug` | Only `stress`, `full` and matching `custom` patterns find tests in `tests/`; the other filters match no test name, so a pass proves nothing. `full` asks for confirmation |
 | [`load_test.ps1`](load_test.ps1) | PowerShell version of the load runner | PowerShell, Cargo | same commands | Local only |
 | [`load_test.test.sh`](load_test.test.sh) | Smoke test of `load_test.sh` with a stub cargo | Bash | none | Compiles nothing |
 | [`run_tests_with_coverage.sh`](run_tests_with_coverage.sh) | Coverage report in `coverage/`, 95% threshold | `cargo-tarpaulin` | none | Installs tarpaulin if missing |
