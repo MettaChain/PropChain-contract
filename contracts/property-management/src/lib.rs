@@ -1776,6 +1776,54 @@ pub mod property_management {
             );
         }
     }
+
+    #[cfg(test)]
+    mod baseline_lease_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        fn lease(pm: &mut PropertyManagement, rent: Balance, fee_bps: u16) -> Result<u64, Error> {
+            let a = accounts();
+            pm.create_lease(1, a.bob, a.charlie, rent, 86_400, fee_bps, 0, 0)
+        }
+
+        #[ink::test]
+        fn a_lease_can_be_created_and_ended_once() {
+            caller(accounts().alice);
+            let mut pm = PropertyManagement::new();
+            let id = lease(&mut pm, 1_000, 500).expect("lease");
+            assert_eq!(pm.end_lease(id), Ok(()));
+            assert_eq!(pm.get_lease(id).unwrap().status, LeaseStatus::Ended);
+            assert_eq!(pm.end_lease(id), Err(Error::InvalidStatus));
+        }
+
+        #[ink::test]
+        fn strangers_cannot_manage() {
+            let a = accounts();
+            caller(a.alice);
+            let mut pm = PropertyManagement::new();
+            caller(a.eve);
+            assert_eq!(pm.add_manager(a.eve), Err(Error::Unauthorized));
+            assert_eq!(lease(&mut pm, 1_000, 500), Err(Error::NotLandlordOrManager));
+        }
+
+        #[ink::test]
+        fn invalid_lease_terms_are_rejected() {
+            caller(accounts().alice);
+            let mut pm = PropertyManagement::new();
+            assert_eq!(lease(&mut pm, 0, 500), Err(Error::InvalidAmount));
+            assert_eq!(lease(&mut pm, 1_000, 10_001), Err(Error::InvalidFee));
+            assert_eq!(pm.end_lease(99), Err(Error::NotFound));
+        }
+    }
 }
 
 pub mod permit_module {

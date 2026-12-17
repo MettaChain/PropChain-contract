@@ -190,4 +190,60 @@ mod property_escrow {
             assert!(escrow.is_refunded());
         }
     }
+
+    #[cfg(test)]
+    mod baseline_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        fn escrow() -> PropertyEscrow {
+            let a = accounts();
+            caller(a.alice);
+            test::set_block_number::<DefaultEnvironment>(1);
+            test::set_value_transferred::<DefaultEnvironment>(1_000);
+            let conditions = vec![(a.bob, Hash::from([1u8; 32])), (a.eve, Hash::from([2u8; 32]))];
+            PropertyEscrow::new(a.alice, a.charlie, a.django, 1_000, conditions, 100)
+        }
+
+        #[ink::test]
+        fn one_of_two_confirmations_does_not_release() {
+            let mut c = escrow();
+            caller(accounts().bob);
+            assert_eq!(c.confirm_condition(0), Ok(()));
+            assert!(!c.is_released());
+            assert_eq!(c.confirm_condition(0), Err(Error::AlreadyConfirmed));
+        }
+
+        #[ink::test]
+        fn only_named_parties_can_act() {
+            let a = accounts();
+            let mut c = escrow();
+            caller(a.eve);
+            assert_eq!(c.confirm_condition(0), Err(Error::Unauthorized));
+            assert_eq!(c.raise_dispute(), Err(Error::Unauthorized));
+            assert_eq!(c.resolve_dispute(true), Err(Error::Unauthorized));
+        }
+
+        #[ink::test]
+        fn out_of_order_actions_are_rejected() {
+            let a = accounts();
+            let mut c = escrow();
+            assert_eq!(c.confirm_condition(9), Err(Error::InvalidCondition));
+            assert_eq!(c.refund(), Err(Error::TimeoutNotReached));
+            caller(a.django);
+            assert_eq!(c.resolve_dispute(true), Err(Error::NotDisputed));
+            caller(a.charlie);
+            assert_eq!(c.raise_dispute(), Ok(()));
+            caller(a.bob);
+            assert_eq!(c.confirm_condition(0), Err(Error::Disputed));
+        }
+    }
 }
