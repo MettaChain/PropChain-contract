@@ -60,6 +60,24 @@ For full setup instructions see [DEVELOPMENT.md](./DEVELOPMENT.md).
 
 ---
 
+## Required checks before opening a pull request
+
+Run these from the repository root. The toolchain is the nightly pinned in [`rust-toolchain.toml`](./rust-toolchain.toml).
+
+| Check | Command |
+|-------|---------|
+| Format | `cargo fmt --all -- --check` |
+| Lint | `cargo clippy --all-targets --all-features -- -D warnings` |
+| Tests | `cargo test --all-features --workspace` |
+| Advisories | `cargo audit` (install with `cargo install cargo-audit --locked`; settings in [`audit.toml`](./audit.toml)) |
+| Licences, bans, sources | `cargo deny check` (install with `cargo install cargo-deny --locked`; settings in [`deny.toml`](./deny.toml)) |
+
+For a change under `contract-extensions/`, also run `cargo test --manifest-path <crate>/Cargo.toml`: those crates are not part of the workspace.
+
+If a check already fails on `main`, say so in the pull request and show that your change adds no new failures.
+
+---
+
 ## Pull Request Guidelines
 
 - **One concern per PR** — keep changes focused.
