@@ -83,32 +83,32 @@ graph TD
 |----------|-------|----------------------|
 | `identity` | `propchain-identity` | On-chain KYC / DID registry |
 | `metadata` | `propchain-metadata` | Property metadata & IPFS pinning |
-| `fractional` | `propchain-fractional` | Fractional ownership tokens |
-| `ipfs-metadata` | `propchain-ipfs-metadata` | IPFS CID storage helpers |
+| `fractional` | `fractional` | Fractional ownership tokens |
+| `ipfs-metadata` | `ipfs-metadata` | IPFS CID storage helpers |
 | `lending` | `propchain-lending` | Collateral, pools, loans, liquidations, yield |
 | `insurance` | `propchain-insurance` | Dynamic premiums, risk pools, claims |
-| `staking` | `propchain-staking` | Token staking & rewards |
+| `staking` | `staking` | Token staking & rewards |
 | `dex` | `propchain-dex` | On-chain swap / AMM |
-| `oracle` | `propchain-oracle` | Price feed aggregation |
-| `mock-oracle` | `propchain-mock-oracle` | Deterministic test oracle |
+| `oracle` | `oracle` | Price feed aggregation |
+| `mock-oracle` | `mock-oracle` | Deterministic test oracle |
 | `bridge` | `propchain-bridge` | Cross-chain asset bridge |
-| `governance` | `propchain-governance` | Proposals & voting |
-| `compliance_registry` | `propchain-compliance-registry` | AML/KYC compliance records |
-| `gdpr` | `propchain-gdpr` | GDPR data erasure requests |
+| `governance` | `governance` | Proposals & voting |
+| `compliance_registry` | `compliance_registry` | AML/KYC compliance records |
+| `gdpr` | `propchain-gdpr` | GDPR consent, retention policies and data access requests |
 | `sanctions` | `propchain-sanctions` | OFAC/sanctions screening |
 | `factory` | `propchain-factory` | Contract deployment factory |
 | `proxy` | `propchain-proxy` | Upgradeable proxy pattern |
 | `analytics` | `propchain-analytics` | On-chain metrics accumulation |
 | `monitoring` | `propchain-monitoring` | Health-check aggregation |
-| `version-registry` | `propchain-version-registry` | Contract version tracking |
+| `version-registry` | `version-registry` | Contract version tracking |
 | `database` | `propchain-database` | Generic key-value store |
 | `multicall` | `propchain-multicall` | Batch message dispatcher |
 | `prediction-market` | `propchain-prediction-market` | Property price prediction markets |
 | `crowdfunding` | `propchain-crowdfunding` | Property crowdfunding campaigns |
 | `fees` | `propchain-fees` | Platform fee configuration |
-| `property-management` | `propchain-property-management` | Ongoing property management |
+| `property-management` | `property-management` | Ongoing property management |
 | `traits` | `propchain-traits` | Shared types, errors, macros |
-| `lib` | `propchain-lib` | Shared utilities & Kani proofs |
+| `lib` | `propchain-contracts` | Property registry: ownership, transfers, escrow, badges, pause, audit trail |
 
 > **DEX scope note (Issue #1116):** the dormant `concentrated_liquidity.rs`
 > module (range-liquidity type sketches) was dead code that was never compiled
@@ -116,6 +116,25 @@ graph TD
 > constant-product AMM (`add_liquidity`/`remove_liquidity` on `LiquidityPool`).
 > Range liquidity over `[lower_tick, upper_tick]` with per-position fee accrual
 > remains out of scope for the current contract.
+
+---
+
+### Core contracts and extensions
+
+| | Core | Extensions |
+|---|---|---|
+| Location | `contracts/` | [`contract-extensions/`](contract-extensions/README.md) |
+| Build | Root Cargo workspace | Each crate on its own (`--manifest-path`) |
+| Maturity | The deployed suite | Self-contained additions, many minimal; not wired into the core |
+
+### Registry, escrow, compliance and bridge
+
+| From | To | How | Notes |
+|------|----|-----|-------|
+| Property registry (`lib`) | Compliance registry | `contract_ref!(ComplianceChecker)::is_compliant` | Only once a registry address is configured |
+| Property management | Compliance registry | same trait | Checks lease parties when configured |
+| Property registry | Escrow | internal: `create_escrow`, `release_escrow`, `refund_escrow` | Escrow lives inside `lib`; no separate escrow crate, and it records amounts without holding funds |
+| Bridge | Property registry | none directly in `contracts/bridge` | Bridge requests carry a token id and are approved by operators |
 
 ---
 
