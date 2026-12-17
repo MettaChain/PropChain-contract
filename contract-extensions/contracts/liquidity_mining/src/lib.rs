@@ -106,4 +106,52 @@ mod liquidity_mining {
             assert_eq!(c.grant_reward(a.bob, 101), Err(Error::BudgetExceeded));
         }
     }
+
+    #[cfg(test)]
+    mod baseline_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        fn mining() -> LiquidityMining {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = LiquidityMining::new(100);
+            c.record_liquidity(a.bob, 10).unwrap();
+            c
+        }
+
+        #[ink::test]
+        fn grants_accumulate_until_claimed() {
+            let a = accounts();
+            let mut c = mining();
+            assert_eq!(c.grant_reward(a.bob, 30), Ok(()));
+            assert_eq!(c.grant_reward(a.bob, 20), Ok(()));
+            assert_eq!(c.reward_of(a.bob), 50);
+        }
+
+        #[ink::test]
+        fn the_budget_is_shared_across_grants() {
+            let a = accounts();
+            let mut c = mining();
+            c.grant_reward(a.bob, 100).unwrap();
+            assert_eq!(c.grant_reward(a.bob, 1), Err(Error::BudgetExceeded));
+        }
+
+        #[ink::test]
+        fn a_provider_with_no_remaining_liquidity_gets_no_grant() {
+            let a = accounts();
+            let mut c = mining();
+            c.record_liquidity(a.bob, 0).unwrap();
+            assert_eq!(c.grant_reward(a.bob, 1), Err(Error::NotProvider));
+            assert_eq!(c.reward_of(a.bob), 0);
+        }
+    }
 }

@@ -3046,4 +3046,50 @@ pub mod compliance_registry {
             );
         }
     }
+
+    #[cfg(test)]
+    mod zk_baseline_tests {
+        use super::*;
+        use ink::env::{test, DefaultEnvironment};
+
+        fn accounts() -> test::DefaultAccounts<DefaultEnvironment> {
+            test::default_accounts::<DefaultEnvironment>()
+        }
+
+        fn caller(who: AccountId) {
+            test::set_caller::<DefaultEnvironment>(who);
+        }
+
+        #[ink::test]
+        fn the_owner_sets_the_zk_compliance_contract() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = ComplianceRegistry::new();
+            assert_eq!(c.get_zk_compliance_contract(), None);
+            assert_eq!(c.set_zk_compliance_contract(a.django), Ok(()));
+            assert_eq!(c.get_zk_compliance_contract(), Some(a.django));
+        }
+
+        #[ink::test]
+        fn non_owners_cannot_set_it() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = ComplianceRegistry::new();
+            caller(a.eve);
+            assert_eq!(
+                c.set_zk_compliance_contract(a.eve),
+                Err(Error::NotAuthorized)
+            );
+            assert_eq!(c.get_zk_compliance_contract(), None);
+        }
+
+        #[ink::test]
+        fn an_unverified_account_fails_the_enhanced_check() {
+            let a = accounts();
+            caller(a.alice);
+            let mut c = ComplianceRegistry::new();
+            c.set_zk_compliance_contract(a.django).unwrap();
+            assert_eq!(c.enhanced_compliance_check(a.bob), Err(Error::NotVerified));
+        }
+    }
 }
