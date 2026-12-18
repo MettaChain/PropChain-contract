@@ -22,6 +22,13 @@ on:
     # Triggers every single night at 02:00 UTC
     - cron: '0 2 * * *'
   workflow_dispatch: # Allows manual trigger for verification
+  pull_request:
+    branches: ['main']
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'deny.toml'
+      - '.github/workflows/nightly-security-audit.yml'
 
 permissions:
   contents: read
@@ -70,20 +77,26 @@ jobs:
       - name: Execute Cargo Deny Checks
         id: deny
         run: |
+          set -o pipefail
           echo "## 📦 Dependency License & Advisory Checks (cargo-deny)" >> AUDIT_LOG.md
           echo "\`\`\`text" >> AUDIT_LOG.md
-          if cargo deny check licenses bans sources 2>&1 | tee -a AUDIT_LOG.md; then
-            echo "deny_exit=0" >> "$GITHUB_OUTPUT"
-          else
-            echo "deny_exit=$?" >> "$GITHUB_OUTPUT"
-            echo "::warning::cargo-deny flagged warnings or errors (see AUDIT_LOG.md)"
-          fi
+          set +e
+          cargo deny check advisories licenses bans sources 2>&1 | tee -a AUDIT_LOG.md
+          DENY_EXIT=$?
+          set -e
           echo "\`\`\`" >> AUDIT_LOG.md
           echo "---" >> AUDIT_LOG.md
+          if [ "$DENY_EXIT" -ne 0 ]; then
+            echo "::warning::cargo-deny flagged warnings or errors (exit code $DENY_EXIT). See AUDIT_LOG.md."
+            echo "deny_exit=$DENY_EXIT" >> "$GITHUB_OUTPUT"
+          else
+            echo "deny_exit=0" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Execute Cargo Audit Sweeps
         id: audit
         run: |
+          set -o pipefail
           echo "## 🔍 Vulnerability Advisory Scans (cargo-audit)" >> AUDIT_LOG.md
           echo "\`\`\`text" >> AUDIT_LOG.md
           set +e
