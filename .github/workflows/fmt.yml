@@ -1,0 +1,38 @@
+name: Format Check
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  fmt:
+    name: cargo fmt check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting across workspace
+        run: cargo fmt --all -- --check
+
+      - name: Check formatting in contract-extensions
+        run: |
+          if [ -d "contract-extensions" ]; then
+            if [ -f "contract-extensions/Cargo.toml" ]; then
+              cargo fmt --manifest-path contract-extensions/Cargo.toml --all -- --check
+            else
+              for manifest in contract-extensions/*/Cargo.toml; do
+                if [ -f "$manifest" ]; then
+                  cargo fmt --manifest-path "$manifest" --all -- --check
+                fi
+              done
+            fi
+          fi
