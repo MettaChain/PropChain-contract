@@ -2422,6 +2422,9 @@ pub mod propchain_contracts {
         /// Registers a new property
         /// Optionally checks compliance if compliance registry is set
         /// Checks identity verification and reputation requirements
+        ///
+        /// Property ids start at 1, increase monotonically, and are never reused.
+        /// Rejected registrations do not consume an id.
         #[ink(message)]
         pub fn register_property(&mut self, metadata: PropertyMetadata) -> Result<u64, Error> {
             self.ensure_not_paused()?;
@@ -2670,6 +2673,9 @@ pub mod propchain_contracts {
         ///
         /// If any property metadata is invalid or any pre-check fails, the entire
         /// batch is rejected and no state changes are applied.
+        ///
+        /// Property ids continue monotonically from the current `property_count`;
+        /// a rejected batch consumes no ids.
         #[ink(message)]
         pub fn batch_register_properties(
             &mut self,
@@ -3134,7 +3140,9 @@ pub mod propchain_contracts {
         ///
         /// # Invariants
         /// The call records `amount` but holds no funds: the message is not payable.
-        /// Escrow ids start at 1 and `released` starts as `false`.
+        /// Escrow ids start at 1, increase monotonically, and are never reused.
+        /// Rejected creates do not consume an id, and closed escrows keep their
+        /// original id. `released` starts as `false`.
         ///
         /// # Errors
         /// - `ContractPaused`, `ZeroAddress`, `ValueOutOfBounds` (zero amount),
@@ -5203,6 +5211,156 @@ mod registry_fallback_tests {
                 .expect("should exist")
                 .released
         );
+    }
+}
+
+#[cfg(test)]
+mod id_monotonicity_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use ink::primitives::AccountId;
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry};
+
+    fn metadata(index: u64) -> PropertyMetadata {
+        PropertyMetadata {
+            location: format!("Monotonic Property {}", index),
+            size: 100 + index,
+            legal_description: "Monotonic id test deed".into(),
+            valuation: 5_000 + index as u128,
+            documents_url: "ipfs://id-monotonicity".into(),
+        }
+    }
+
+    fn invalid_metadata() -> PropertyMetadata {
+        PropertyMetadata {
+            location: String::new(),
+            size: 100,
+            legal_description: "Missing location".into(),
+            valuation: 5_000,
+            documents_url: "ipfs://id-monotonicity".into(),
+        }
+    }
+
+    #[ink::test]
+    fn property_ids_are_monotonic_and_never_reused() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+
+        let first = contract
+            .register_property(metadata(1))
+            .expect("first registration");
+        let second = contract
+            .register_property(metadata(2))
+            .expect("second registration");
+        assert_eq!((first, second), (1, 2));
+
+        let batch = contract
+            .batch_register_properties(vec![metadata(3), metadata(4)])
+            .expect("batch registration");
+        assert_eq!(batch, vec![3, 4]);
+        assert_eq!(contract.property_count(), 4);
+
+        // Rejected single registration consumes no id.
+        assert_eq!(
+            contract.register_property(invalid_metadata()),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(contract.property_count(), 4);
+
+        // Rejected batches consume no ids.
+        assert_eq!(
+            contract.batch_register_properties(vec![metadata(5), invalid_metadata()]),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(contract.property_count(), 4);
+
+        let oversized: Vec<_> = (1..=51).map(metadata).collect();
+        assert_eq!(
+            contract.batch_register_properties(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.property_count(), 4);
+
+        // Transfers do not change the id counter or recycle ids.
+        contract
+            .transfer_property(first, accounts.bob)
+            .expect("transfer");
+        let next = contract
+            .register_property(metadata(6))
+            .expect("registration after transfer");
+        assert_eq!(next, 5);
+        assert_eq!(contract.property_count(), 5);
+
+        let all_ids = vec![first, second, batch[0], batch[1], next];
+        assert!(all_ids.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(contract.get_property(first).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(next).unwrap().owner, accounts.alice);
+    }
+
+    #[ink::test]
+    fn escrow_ids_are_monotonic_and_not_consumed_by_rejected_creates() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let zero = AccountId::from([0u8; 32]);
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata(1))
+            .expect("first property");
+        let second_property = contract
+            .register_property(metadata(2))
+            .expect("second property");
+
+        let first = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("first escrow");
+        assert_eq!(first, 1);
+
+        // Rejected creates do not consume ids.
+        assert_eq!(
+            contract.create_escrow(property_id, accounts.bob, 0),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(
+            contract.create_escrow(property_id, zero, 1_000),
+            Err(Error::ZeroAddress)
+        );
+        assert_eq!(
+            contract.create_escrow(999, accounts.bob, 1_000),
+            Err(Error::PropertyNotFound)
+        );
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(
+            contract.create_escrow(property_id, accounts.bob, 1_000),
+            Err(Error::Unauthorized)
+        );
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+
+        let second = contract
+            .create_escrow(property_id, accounts.charlie, 2_000)
+            .expect("second escrow");
+        assert_eq!(second, 2);
+        // Escrow ids are independent from property ids.
+        let third = contract
+            .create_escrow(second_property, accounts.bob, 3_000)
+            .expect("third escrow");
+        assert_eq!(third, 3);
+
+        // Closing escrow 1 must not recycle its id.
+        contract.refund_escrow(first).expect("refund");
+        assert!(contract.get_escrow(first).unwrap().released);
+        let fourth = contract
+            .create_escrow(property_id, accounts.charlie, 4_000)
+            .expect("fourth escrow");
+        assert_eq!(fourth, 4);
+        assert_eq!(
+            contract.get_escrow(fourth).unwrap().property_id,
+            property_id
+        );
+
+        let ids = vec![first, second, third, fourth];
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        assert!(contract.get_escrow(first).unwrap().released);
+        assert!(!contract.get_escrow(fourth).unwrap().released);
     }
 }
 
