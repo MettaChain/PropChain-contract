@@ -448,6 +448,13 @@ pub mod propchain_contracts {
         pub max_gas_used: u64,
     }
 
+    /// Hard upper bound for [`BatchConfig::max_batch_size`].
+    ///
+    /// Batch calls are bounded so that a single transaction cannot exceed the
+    /// block's work limit. `update_batch_config` rejects any value outside
+    /// `1..=MAX_BATCH_SIZE_CEILING`.
+    pub const MAX_BATCH_SIZE_CEILING: u32 = 200;
+
     /// Configuration for batch operations
     #[derive(
         Debug,
@@ -2670,6 +2677,10 @@ pub mod propchain_contracts {
         ///
         /// If any property metadata is invalid or any pre-check fails, the entire
         /// batch is rejected and no state changes are applied.
+        ///
+        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
+        /// [`Error::BatchSizeExceeded`] when `properties.len()` exceeds the
+        /// configured `max_batch_size`.
         #[ink(message)]
         pub fn batch_register_properties(
             &mut self,
@@ -2749,7 +2760,11 @@ pub mod propchain_contracts {
             Ok(property_ids)
         }
 
-        /// Batch transfers multiple properties to the same recipient
+        /// Batch transfers multiple properties to the same recipient.
+        ///
+        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
+        /// [`Error::BatchSizeExceeded`] when `property_ids.len()` exceeds the
+        /// configured `max_batch_size`.
         #[ink(message)]
         pub fn batch_transfer_properties(
             &mut self,
@@ -2845,7 +2860,13 @@ pub mod propchain_contracts {
             Ok(())
         }
 
-        /// Batch updates metadata for multiple properties
+        /// Batch updates metadata for multiple properties.
+        ///
+        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
+        /// [`Error::BatchSizeExceeded`] when `updates.len()` exceeds the
+        /// configured `max_batch_size`. Processing stops once
+        /// `max_failure_threshold` item failures have been recorded and the
+        /// returned metrics mark the call as `early_terminated`.
         #[ink(message)]
         pub fn batch_update_metadata(
             &mut self,
@@ -2948,7 +2969,11 @@ pub mod propchain_contracts {
             })
         }
 
-        /// Transfers multiple properties to different recipients
+        /// Transfers multiple properties to different recipients.
+        ///
+        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
+        /// [`Error::BatchSizeExceeded`] when `transfers.len()` exceeds the
+        /// configured `max_batch_size`.
         #[ink(message)]
         pub fn batch_transfer_properties_to_multiple(
             &mut self,
@@ -3681,6 +3706,11 @@ pub mod propchain_contracts {
         }
 
         /// Admin-only: update batch operation configuration.
+        ///
+        /// Requires `max_batch_size` in `1..=MAX_BATCH_SIZE_CEILING` and
+        /// `max_failure_threshold` in `1..=max_batch_size`. Invalid values are
+        /// rejected with [`Error::InvalidMetadata`] and leave the stored
+        /// configuration unchanged.
         #[ink(message)]
         pub fn update_batch_config(
             &mut self,
@@ -3698,7 +3728,7 @@ pub mod propchain_contracts {
                 );
                 return Err(Error::Unauthorized);
             }
-            if max_batch_size == 0 || max_batch_size > 200 {
+            if max_batch_size == 0 || max_batch_size > MAX_BATCH_SIZE_CEILING {
                 return Err(Error::InvalidMetadata);
             }
             if max_failure_threshold == 0 || max_failure_threshold > max_batch_size {
@@ -5202,6 +5232,226 @@ mod registry_fallback_tests {
                 .get_escrow(escrow_id)
                 .expect("should exist")
                 .released
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch_limit_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry, MAX_BATCH_SIZE_CEILING};
+
+    fn metadata(index: u64) -> PropertyMetadata {
+        PropertyMetadata {
+            location: format!("Batch Property {}", index),
+            size: 100 + index,
+            legal_description: "Batch limit test deed".into(),
+            valuation: 5_000 + index as u128,
+            documents_url: "ipfs://batch-limit-test".into(),
+        }
+    }
+
+    #[ink::test]
+    fn batch_config_defaults_and_update_bounds_are_enforced() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        let mut contract = PropertyRegistry::new();
+
+        let defaults = contract.get_batch_config();
+        assert_eq!(defaults.max_batch_size, 50);
+        assert_eq!(defaults.max_failure_threshold, 5);
+        assert_eq!(contract.get_max_batch_size(), 50);
+        assert_eq!(MAX_BATCH_SIZE_CEILING, 200);
+
+        // Non-admin callers cannot change the limits.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            contract.update_batch_config(10, 2),
+            Err(Error::Unauthorized)
+        );
+
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        assert_eq!(
+            contract.update_batch_config(0, 1),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.update_batch_config(MAX_BATCH_SIZE_CEILING + 1, 1),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.update_batch_config(10, 0),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.update_batch_config(10, 11),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(contract.get_max_batch_size(), 50);
+
+        contract
+            .update_batch_config(10, 3)
+            .expect("valid batch config");
+        let updated = contract.get_batch_config();
+        assert_eq!(updated.max_batch_size, 10);
+        assert_eq!(updated.max_failure_threshold, 3);
+        assert_eq!(contract.get_max_batch_size(), 10);
+    }
+
+    #[ink::test]
+    fn batch_register_limits_are_enforced_without_partial_state() {
+        let mut contract = PropertyRegistry::new();
+
+        assert_eq!(
+            contract.batch_register_properties(Vec::new()),
+            Err(Error::ValueOutOfBounds)
+        );
+
+        let oversized: Vec<_> = (1..=51).map(metadata).collect();
+        assert_eq!(
+            contract.batch_register_properties(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.property_count(), 0);
+
+        // Lowering the configured limit is enforced immediately.
+        contract
+            .update_batch_config(2, 1)
+            .expect("valid batch config");
+        let over_configured: Vec<_> = (1..=3).map(metadata).collect();
+        assert_eq!(
+            contract.batch_register_properties(over_configured),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.property_count(), 0);
+
+        let at_limit: Vec<_> = (1..=2).map(metadata).collect();
+        let ids = contract
+            .batch_register_properties(at_limit)
+            .expect("batch at the configured limit");
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(contract.property_count(), 2);
+    }
+
+    #[ink::test]
+    fn batch_transfer_limits_are_enforced() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        for index in 1..=3 {
+            contract
+                .register_property(metadata(index))
+                .expect("registration");
+        }
+        contract
+            .update_batch_config(2, 1)
+            .expect("valid batch config");
+
+        assert_eq!(
+            contract.batch_transfer_properties(Vec::new(), accounts.bob),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(
+            contract.batch_transfer_properties(vec![1, 2, 3], accounts.bob),
+            Err(Error::BatchSizeExceeded)
+        );
+        // The rejected batch changed no ownership state.
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.alice);
+
+        contract
+            .batch_transfer_properties(vec![1, 2], accounts.bob)
+            .expect("batch at the configured limit");
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(2).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(3).unwrap().owner, accounts.alice);
+    }
+
+    #[ink::test]
+    fn batch_transfer_to_multiple_limits_are_enforced() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        for index in 1..=3 {
+            contract
+                .register_property(metadata(index))
+                .expect("registration");
+        }
+        contract
+            .update_batch_config(2, 1)
+            .expect("valid batch config");
+
+        assert_eq!(
+            contract.batch_transfer_properties_to_multiple(Vec::new()),
+            Err(Error::ValueOutOfBounds)
+        );
+        let oversized = vec![(1, accounts.bob), (2, accounts.bob), (3, accounts.bob)];
+        assert_eq!(
+            contract.batch_transfer_properties_to_multiple(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.alice);
+
+        contract
+            .batch_transfer_properties_to_multiple(vec![(1, accounts.bob), (2, accounts.charlie)])
+            .expect("batch at the configured limit");
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(2).unwrap().owner, accounts.charlie);
+        assert_eq!(contract.get_property(3).unwrap().owner, accounts.alice);
+    }
+
+    #[ink::test]
+    fn batch_update_metadata_limits_and_failure_threshold_are_enforced() {
+        let mut contract = PropertyRegistry::new();
+        for index in 1..=2 {
+            contract
+                .register_property(metadata(index))
+                .expect("registration");
+        }
+
+        assert_eq!(
+            contract.batch_update_metadata(Vec::new()),
+            Err(Error::ValueOutOfBounds)
+        );
+        let oversized: Vec<_> = (1..=51).map(|i| (i, metadata(i))).collect();
+        assert_eq!(
+            contract.batch_update_metadata(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+
+        // max_batch_size = 5, max_failure_threshold = 2.
+        contract
+            .update_batch_config(5, 2)
+            .expect("valid batch config");
+
+        // The third item is never read once two failures are recorded.
+        let result = contract
+            .batch_update_metadata(vec![
+                (999, metadata(3)),
+                (998, metadata(4)),
+                (1, metadata(5)),
+            ])
+            .expect("partial batch result");
+        assert!(result.successes.is_empty());
+        assert_eq!(result.failures.len(), 2);
+        assert_eq!(result.metrics.total_items, 3);
+        assert_eq!(result.metrics.successful_items, 0);
+        assert_eq!(result.metrics.failed_items, 2);
+        assert!(result.metrics.early_terminated);
+        // Early termination prevented the valid third update from being applied.
+        assert_eq!(
+            contract.get_property(1).unwrap().metadata.location,
+            "Batch Property 1"
+        );
+
+        let result = contract
+            .batch_update_metadata(vec![(1, metadata(10))])
+            .expect("valid update");
+        assert_eq!(result.successes, vec![1]);
+        assert!(result.failures.is_empty());
+        assert!(!result.metrics.early_terminated);
+        assert_eq!(
+            contract.get_property(1).unwrap().metadata.location,
+            "Batch Property 10"
         );
     }
 }
