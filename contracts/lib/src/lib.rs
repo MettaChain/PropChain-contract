@@ -5333,5 +5333,437 @@ mod reentrancy_coverage_tests {
     }
 }
 
+#[cfg(test)]
+mod registry_fallback_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry};
+
+    fn metadata(location: &str) -> PropertyMetadata {
+        PropertyMetadata {
+            location: location.into(),
+            size: 100,
+            legal_description: "Fallback coverage deed".into(),
+            valuation: 5_000,
+            documents_url: "ipfs://fallback".into(),
+        }
+    }
+
+    #[ink::test]
+    fn register_property_flow_runs_in_the_default_test_suite() {
+        let mut contract = PropertyRegistry::new();
+        let owner = test::default_accounts::<DefaultEnvironment>().alice;
+
+        let first = contract
+            .register_property(metadata("Fallback One"))
+            .expect("first registration");
+        let second = contract
+            .register_property(metadata("Fallback Two"))
+            .expect("second registration");
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert_eq!(contract.property_count(), 2);
+
+        let stored = contract.get_property(first).expect("should exist");
+        assert_eq!(stored.owner, owner);
+        assert_eq!(stored.metadata.location, "Fallback One");
+        assert_eq!(stored.metadata.valuation, 5_000);
+
+        let owned = contract.get_owner_properties(owner);
+        assert_eq!(owned, vec![1, 2]);
+    }
+
+    #[ink::test]
+    fn register_property_rejects_invalid_metadata() {
+        let mut contract = PropertyRegistry::new();
+
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "".into(),
+                size: 100,
+                legal_description: "Missing location".into(),
+                valuation: 5_000,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "Too Small".into(),
+                size: 0,
+                legal_description: "Below MIN_PROPERTY_SIZE".into(),
+                valuation: 5_000,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "No Value".into(),
+                size: 100,
+                legal_description: "Below MIN_VALUATION".into(),
+                valuation: 0,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(contract.property_count(), 0);
+    }
+
+    #[ink::test]
+    fn transfer_property_updates_owner_mappings_and_gates_callers() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Transferable"))
+            .expect("registration");
+
+        // A third party cannot move someone else's property.
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(
+            contract.transfer_property(property_id, accounts.bob),
+            Err(Error::Unauthorized)
+        );
+
+        // The current owner can.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        contract
+            .transfer_property(property_id, accounts.bob)
+            .expect("transfer");
+
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.bob
+        );
+        assert!(contract.get_owner_properties(accounts.alice).is_empty());
+        assert_eq!(
+            contract.get_owner_properties(accounts.bob),
+            vec![property_id]
+        );
+
+        // And the new owner can pass it on again.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        contract
+            .transfer_property(property_id, accounts.charlie)
+            .expect("re-transfer");
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.charlie
+        );
+    }
+
+    #[ink::test]
+    fn escrow_lifecycle_covers_release_refund_and_authorization() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Escrowed"))
+            .expect("registration");
+
+        // Seller-side validation errors.
+        assert_eq!(
+            contract.create_escrow(999, accounts.bob, 1_000),
+            Err(Error::PropertyNotFound)
+        );
+        assert_eq!(
+            contract.create_escrow(property_id, accounts.bob, 0),
+            Err(Error::ValueOutOfBounds)
+        );
+
+        let escrow_id = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("escrow creation");
+        let escrow = contract.get_escrow(escrow_id).expect("should exist");
+        assert_eq!(escrow.buyer, accounts.bob);
+        assert_eq!(escrow.seller, accounts.alice);
+        assert!(!escrow.released);
+
+        // Third parties can neither release nor refund.
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(contract.release_escrow(escrow_id), Err(Error::Unauthorized));
+        assert_eq!(contract.refund_escrow(escrow_id), Err(Error::Unauthorized));
+
+        // The seller refunds; the escrow is then closed for good.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        contract.refund_escrow(escrow_id).expect("refund");
+        assert!(
+            contract
+                .get_escrow(escrow_id)
+                .expect("should exist")
+                .released
+        );
+        assert_eq!(
+            contract.refund_escrow(escrow_id),
+            Err(Error::EscrowAlreadyReleased)
+        );
+    }
+
+    #[ink::test]
+    fn escrow_release_by_buyer_surfaces_the_self_transfer_guard() {
+        // Known defect (documented here so a fix cannot slip silently):
+        // release_escrow delegates to transfer_property(property, buyer)
+        // while the caller IS the buyer, so ensure_not_self rejects every
+        // release with SelfTransferNotAllowed. The happy path cannot be
+        // exercised until release_escrow routes the ownership move through
+        // an internal helper that skips the caller==recipient guard.
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Sold Via Escrow"))
+            .expect("registration");
+        let escrow_id = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("escrow creation");
+
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            contract.release_escrow(escrow_id),
+            Err(Error::SelfTransferNotAllowed)
+        );
+
+        // Nothing moved: ownership and escrow state are untouched.
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.alice
+        );
+        assert!(
+            !contract
+                .get_escrow(escrow_id)
+                .expect("should exist")
+                .released
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch_limit_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry, MAX_BATCH_SIZE_CEILING};
+
+    fn metadata(index: u64) -> PropertyMetadata {
+        PropertyMetadata {
+            location: format!("Batch Property {}", index),
+            size: 100 + index,
+            legal_description: "Batch limit test deed".into(),
+            valuation: 5_000 + index as u128,
+            documents_url: "ipfs://batch-limit-test".into(),
+        }
+    }
+
+    #[ink::test]
+    fn batch_config_defaults_and_update_bounds_are_enforced() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        let mut contract = PropertyRegistry::new();
+
+        let defaults = contract.get_batch_config();
+        assert_eq!(defaults.max_batch_size, 50);
+        assert_eq!(defaults.max_failure_threshold, 5);
+        assert_eq!(contract.get_max_batch_size(), 50);
+        assert_eq!(MAX_BATCH_SIZE_CEILING, 200);
+
+        // Non-admin callers cannot change the limits.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            contract.update_batch_config(10, 2),
+            Err(Error::Unauthorized)
+        );
+
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        assert_eq!(
+            contract.update_batch_config(0, 1),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.update_batch_config(MAX_BATCH_SIZE_CEILING + 1, 1),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.update_batch_config(10, 0),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.update_batch_config(10, 11),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(contract.get_max_batch_size(), 50);
+
+        contract
+            .update_batch_config(10, 3)
+            .expect("valid batch config");
+        let updated = contract.get_batch_config();
+        assert_eq!(updated.max_batch_size, 10);
+        assert_eq!(updated.max_failure_threshold, 3);
+        assert_eq!(contract.get_max_batch_size(), 10);
+    }
+
+    #[ink::test]
+    fn batch_register_limits_are_enforced_without_partial_state() {
+        let mut contract = PropertyRegistry::new();
+
+        assert_eq!(
+            contract.batch_register_properties(Vec::new()),
+            Err(Error::ValueOutOfBounds)
+        );
+
+        let oversized: Vec<_> = (1..=51).map(metadata).collect();
+        assert_eq!(
+            contract.batch_register_properties(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.property_count(), 0);
+
+        // Lowering the configured limit is enforced immediately.
+        contract
+            .update_batch_config(2, 1)
+            .expect("valid batch config");
+        let over_configured: Vec<_> = (1..=3).map(metadata).collect();
+        assert_eq!(
+            contract.batch_register_properties(over_configured),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.property_count(), 0);
+
+        let at_limit: Vec<_> = (1..=2).map(metadata).collect();
+        let ids = contract
+            .batch_register_properties(at_limit)
+            .expect("batch at the configured limit");
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(contract.property_count(), 2);
+    }
+
+    #[ink::test]
+    fn batch_transfer_limits_are_enforced() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        for index in 1..=3 {
+            contract
+                .register_property(metadata(index))
+                .expect("registration");
+        }
+        contract
+            .update_batch_config(2, 1)
+            .expect("valid batch config");
+
+        assert_eq!(
+            contract.batch_transfer_properties(Vec::new(), accounts.bob),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(
+            contract.batch_transfer_properties(vec![1, 2, 3], accounts.bob),
+            Err(Error::BatchSizeExceeded)
+        );
+        // The rejected batch changed no ownership state.
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.alice);
+
+        contract
+            .batch_transfer_properties(vec![1, 2], accounts.bob)
+            .expect("batch at the configured limit");
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(2).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(3).unwrap().owner, accounts.alice);
+    }
+
+    #[ink::test]
+    fn batch_transfer_to_multiple_limits_are_enforced() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        for index in 1..=3 {
+            contract
+                .register_property(metadata(index))
+                .expect("registration");
+        }
+        contract
+            .update_batch_config(2, 1)
+            .expect("valid batch config");
+
+        assert_eq!(
+            contract.batch_transfer_properties_to_multiple(Vec::new()),
+            Err(Error::ValueOutOfBounds)
+        );
+        let oversized = vec![(1, accounts.bob), (2, accounts.bob), (3, accounts.bob)];
+        assert_eq!(
+            contract.batch_transfer_properties_to_multiple(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.alice);
+
+        contract
+            .batch_transfer_properties_to_multiple(vec![(1, accounts.bob), (2, accounts.charlie)])
+            .expect("batch at the configured limit");
+        assert_eq!(contract.get_property(1).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(2).unwrap().owner, accounts.charlie);
+        assert_eq!(contract.get_property(3).unwrap().owner, accounts.alice);
+    }
+
+    #[ink::test]
+    fn batch_update_metadata_limits_and_failure_threshold_are_enforced() {
+        let mut contract = PropertyRegistry::new();
+        for index in 1..=2 {
+            contract
+                .register_property(metadata(index))
+                .expect("registration");
+        }
+
+        assert_eq!(
+            contract.batch_update_metadata(Vec::new()),
+            Err(Error::ValueOutOfBounds)
+        );
+        let oversized: Vec<_> = (1..=51).map(|i| (i, metadata(i))).collect();
+        assert_eq!(
+            contract.batch_update_metadata(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+
+        // max_batch_size = 5, max_failure_threshold = 2.
+        contract
+            .update_batch_config(5, 2)
+            .expect("valid batch config");
+
+        // The third item is never read once two failures are recorded.
+        let result = contract
+            .batch_update_metadata(vec![
+                (999, metadata(3)),
+                (998, metadata(4)),
+                (1, metadata(5)),
+            ])
+            .expect("partial batch result");
+        assert!(result.successes.is_empty());
+        assert_eq!(result.failures.len(), 2);
+        assert_eq!(result.metrics.total_items, 3);
+        assert_eq!(result.metrics.successful_items, 0);
+        assert_eq!(result.metrics.failed_items, 2);
+        assert!(result.metrics.early_terminated);
+        // Early termination prevented the valid third update from being applied.
+        assert_eq!(
+            contract.get_property(1).unwrap().metadata.location,
+            "Batch Property 1"
+        );
+
+        let result = contract
+            .batch_update_metadata(vec![(1, metadata(10))])
+            .expect("valid update");
+        assert_eq!(result.successes, vec![1]);
+        assert!(result.failures.is_empty());
+        assert!(!result.metrics.early_terminated);
+        assert_eq!(
+            contract.get_property(1).unwrap().metadata.location,
+            "Batch Property 10"
+        );
+    }
+}
+
 #[cfg(kani)]
 mod verification;
