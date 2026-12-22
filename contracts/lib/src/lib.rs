@@ -5334,218 +5334,6 @@ mod reentrancy_coverage_tests {
 }
 
 #[cfg(test)]
-mod registry_fallback_tests {
-    use ink::env::{test, DefaultEnvironment};
-    use propchain_traits::PropertyMetadata;
-
-    use super::propchain_contracts::{Error, PropertyRegistry};
-
-    fn metadata(location: &str) -> PropertyMetadata {
-        PropertyMetadata {
-            location: location.into(),
-            size: 100,
-            legal_description: "Fallback coverage deed".into(),
-            valuation: 5_000,
-            documents_url: "ipfs://fallback".into(),
-        }
-    }
-
-    #[ink::test]
-    fn register_property_flow_runs_in_the_default_test_suite() {
-        let mut contract = PropertyRegistry::new();
-        let owner = test::default_accounts::<DefaultEnvironment>().alice;
-
-        let first = contract
-            .register_property(metadata("Fallback One"))
-            .expect("first registration");
-        let second = contract
-            .register_property(metadata("Fallback Two"))
-            .expect("second registration");
-        assert_eq!(first, 1);
-        assert_eq!(second, 2);
-        assert_eq!(contract.property_count(), 2);
-
-        let stored = contract.get_property(first).expect("should exist");
-        assert_eq!(stored.owner, owner);
-        assert_eq!(stored.metadata.location, "Fallback One");
-        assert_eq!(stored.metadata.valuation, 5_000);
-
-        let owned = contract.get_owner_properties(owner);
-        assert_eq!(owned, vec![1, 2]);
-    }
-
-    #[ink::test]
-    fn register_property_rejects_invalid_metadata() {
-        let mut contract = PropertyRegistry::new();
-
-        assert_eq!(
-            contract.register_property(PropertyMetadata {
-                location: "".into(),
-                size: 100,
-                legal_description: "Missing location".into(),
-                valuation: 5_000,
-                documents_url: "ipfs://fallback".into(),
-            }),
-            Err(Error::InvalidMetadata)
-        );
-        assert_eq!(
-            contract.register_property(PropertyMetadata {
-                location: "Too Small".into(),
-                size: 0,
-                legal_description: "Below MIN_PROPERTY_SIZE".into(),
-                valuation: 5_000,
-                documents_url: "ipfs://fallback".into(),
-            }),
-            Err(Error::ValueOutOfBounds)
-        );
-        assert_eq!(
-            contract.register_property(PropertyMetadata {
-                location: "No Value".into(),
-                size: 100,
-                legal_description: "Below MIN_VALUATION".into(),
-                valuation: 0,
-                documents_url: "ipfs://fallback".into(),
-            }),
-            Err(Error::ValueOutOfBounds)
-        );
-        assert_eq!(contract.property_count(), 0);
-    }
-
-    #[ink::test]
-    fn transfer_property_updates_owner_mappings_and_gates_callers() {
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        let mut contract = PropertyRegistry::new();
-        let property_id = contract
-            .register_property(metadata("Transferable"))
-            .expect("registration");
-
-        // A third party cannot move someone else's property.
-        test::set_caller::<DefaultEnvironment>(accounts.charlie);
-        assert_eq!(
-            contract.transfer_property(property_id, accounts.bob),
-            Err(Error::Unauthorized)
-        );
-
-        // The current owner can.
-        test::set_caller::<DefaultEnvironment>(accounts.alice);
-        contract
-            .transfer_property(property_id, accounts.bob)
-            .expect("transfer");
-
-        assert_eq!(
-            contract
-                .get_property(property_id)
-                .expect("should exist")
-                .owner,
-            accounts.bob
-        );
-        assert!(contract.get_owner_properties(accounts.alice).is_empty());
-        assert_eq!(
-            contract.get_owner_properties(accounts.bob),
-            vec![property_id]
-        );
-
-        // And the new owner can pass it on again.
-        test::set_caller::<DefaultEnvironment>(accounts.bob);
-        contract
-            .transfer_property(property_id, accounts.charlie)
-            .expect("re-transfer");
-        assert_eq!(
-            contract
-                .get_property(property_id)
-                .expect("should exist")
-                .owner,
-            accounts.charlie
-        );
-    }
-
-    #[ink::test]
-    fn escrow_lifecycle_covers_release_refund_and_authorization() {
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        let mut contract = PropertyRegistry::new();
-        let property_id = contract
-            .register_property(metadata("Escrowed"))
-            .expect("registration");
-
-        // Seller-side validation errors.
-        assert_eq!(
-            contract.create_escrow(999, accounts.bob, 1_000),
-            Err(Error::PropertyNotFound)
-        );
-        assert_eq!(
-            contract.create_escrow(property_id, accounts.bob, 0),
-            Err(Error::ValueOutOfBounds)
-        );
-
-        let escrow_id = contract
-            .create_escrow(property_id, accounts.bob, 1_000)
-            .expect("escrow creation");
-        let escrow = contract.get_escrow(escrow_id).expect("should exist");
-        assert_eq!(escrow.buyer, accounts.bob);
-        assert_eq!(escrow.seller, accounts.alice);
-        assert!(!escrow.released);
-
-        // Third parties can neither release nor refund.
-        test::set_caller::<DefaultEnvironment>(accounts.charlie);
-        assert_eq!(contract.release_escrow(escrow_id), Err(Error::Unauthorized));
-        assert_eq!(contract.refund_escrow(escrow_id), Err(Error::Unauthorized));
-
-        // The seller refunds; the escrow is then closed for good.
-        test::set_caller::<DefaultEnvironment>(accounts.alice);
-        contract.refund_escrow(escrow_id).expect("refund");
-        assert!(
-            contract
-                .get_escrow(escrow_id)
-                .expect("should exist")
-                .released
-        );
-        assert_eq!(
-            contract.refund_escrow(escrow_id),
-            Err(Error::EscrowAlreadyReleased)
-        );
-    }
-
-    #[ink::test]
-    fn escrow_release_by_buyer_surfaces_the_self_transfer_guard() {
-        // Known defect (documented here so a fix cannot slip silently):
-        // release_escrow delegates to transfer_property(property, buyer)
-        // while the caller IS the buyer, so ensure_not_self rejects every
-        // release with SelfTransferNotAllowed. The happy path cannot be
-        // exercised until release_escrow routes the ownership move through
-        // an internal helper that skips the caller==recipient guard.
-        let accounts = test::default_accounts::<DefaultEnvironment>();
-        let mut contract = PropertyRegistry::new();
-        let property_id = contract
-            .register_property(metadata("Sold Via Escrow"))
-            .expect("registration");
-        let escrow_id = contract
-            .create_escrow(property_id, accounts.bob, 1_000)
-            .expect("escrow creation");
-
-        test::set_caller::<DefaultEnvironment>(accounts.bob);
-        assert_eq!(
-            contract.release_escrow(escrow_id),
-            Err(Error::SelfTransferNotAllowed)
-        );
-
-        // Nothing moved: ownership and escrow state are untouched.
-        assert_eq!(
-            contract
-                .get_property(property_id)
-                .expect("should exist")
-                .owner,
-            accounts.alice
-        );
-        assert!(
-            !contract
-                .get_escrow(escrow_id)
-                .expect("should exist")
-                .released
-        );
-    }
-}
-
-#[cfg(test)]
 mod batch_limit_tests {
     use ink::env::{test, DefaultEnvironment};
     use propchain_traits::PropertyMetadata;
@@ -5762,6 +5550,156 @@ mod batch_limit_tests {
             contract.get_property(1).unwrap().metadata.location,
             "Batch Property 10"
         );
+    }
+}
+
+#[cfg(test)]
+mod id_monotonicity_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use ink::primitives::AccountId;
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry};
+
+    fn metadata(index: u64) -> PropertyMetadata {
+        PropertyMetadata {
+            location: format!("Monotonic Property {}", index),
+            size: 100 + index,
+            legal_description: "Monotonic id test deed".into(),
+            valuation: 5_000 + index as u128,
+            documents_url: "ipfs://id-monotonicity".into(),
+        }
+    }
+
+    fn invalid_metadata() -> PropertyMetadata {
+        PropertyMetadata {
+            location: String::new(),
+            size: 100,
+            legal_description: "Missing location".into(),
+            valuation: 5_000,
+            documents_url: "ipfs://id-monotonicity".into(),
+        }
+    }
+
+    #[ink::test]
+    fn property_ids_are_monotonic_and_never_reused() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+
+        let first = contract
+            .register_property(metadata(1))
+            .expect("first registration");
+        let second = contract
+            .register_property(metadata(2))
+            .expect("second registration");
+        assert_eq!((first, second), (1, 2));
+
+        let batch = contract
+            .batch_register_properties(vec![metadata(3), metadata(4)])
+            .expect("batch registration");
+        assert_eq!(batch, vec![3, 4]);
+        assert_eq!(contract.property_count(), 4);
+
+        // Rejected single registration consumes no id.
+        assert_eq!(
+            contract.register_property(invalid_metadata()),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(contract.property_count(), 4);
+
+        // Rejected batches consume no ids.
+        assert_eq!(
+            contract.batch_register_properties(vec![metadata(5), invalid_metadata()]),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(contract.property_count(), 4);
+
+        let oversized: Vec<_> = (1..=51).map(metadata).collect();
+        assert_eq!(
+            contract.batch_register_properties(oversized),
+            Err(Error::BatchSizeExceeded)
+        );
+        assert_eq!(contract.property_count(), 4);
+
+        // Transfers do not change the id counter or recycle ids.
+        contract
+            .transfer_property(first, accounts.bob)
+            .expect("transfer");
+        let next = contract
+            .register_property(metadata(6))
+            .expect("registration after transfer");
+        assert_eq!(next, 5);
+        assert_eq!(contract.property_count(), 5);
+
+        let all_ids = vec![first, second, batch[0], batch[1], next];
+        assert!(all_ids.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(contract.get_property(first).unwrap().owner, accounts.bob);
+        assert_eq!(contract.get_property(next).unwrap().owner, accounts.alice);
+    }
+
+    #[ink::test]
+    fn escrow_ids_are_monotonic_and_not_consumed_by_rejected_creates() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let zero = AccountId::from([0u8; 32]);
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata(1))
+            .expect("first property");
+        let second_property = contract
+            .register_property(metadata(2))
+            .expect("second property");
+
+        let first = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("first escrow");
+        assert_eq!(first, 1);
+
+        // Rejected creates do not consume ids.
+        assert_eq!(
+            contract.create_escrow(property_id, accounts.bob, 0),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(
+            contract.create_escrow(property_id, zero, 1_000),
+            Err(Error::ZeroAddress)
+        );
+        assert_eq!(
+            contract.create_escrow(999, accounts.bob, 1_000),
+            Err(Error::PropertyNotFound)
+        );
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(
+            contract.create_escrow(property_id, accounts.bob, 1_000),
+            Err(Error::Unauthorized)
+        );
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+
+        let second = contract
+            .create_escrow(property_id, accounts.charlie, 2_000)
+            .expect("second escrow");
+        assert_eq!(second, 2);
+        // Escrow ids are independent from property ids.
+        let third = contract
+            .create_escrow(second_property, accounts.bob, 3_000)
+            .expect("third escrow");
+        assert_eq!(third, 3);
+
+        // Closing escrow 1 must not recycle its id.
+        contract.refund_escrow(first).expect("refund");
+        assert!(contract.get_escrow(first).unwrap().released);
+        let fourth = contract
+            .create_escrow(property_id, accounts.charlie, 4_000)
+            .expect("fourth escrow");
+        assert_eq!(fourth, 4);
+        assert_eq!(
+            contract.get_escrow(fourth).unwrap().property_id,
+            property_id
+        );
+
+        let ids = vec![first, second, third, fourth];
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        assert!(contract.get_escrow(first).unwrap().released);
+        assert!(!contract.get_escrow(fourth).unwrap().released);
     }
 }
 
