@@ -14,6 +14,27 @@ pub enum ReentrancyError {
 /// in the middle of a protected operation. If a reentrancy attempt is detected,
 /// the guard returns an error.
 ///
+/// # Coverage in `PropertyRegistry`
+///
+/// Entry points that make cross-contract calls or move property ownership are
+/// wrapped with [`non_reentrant!`]:
+///
+/// - `register_property` — identity/compliance external calls and state writes.
+/// - `transfer_property` — recipient compliance/identity external calls,
+///   reputation updates, and ownership writes.
+/// - `update_valuation_from_oracle` — oracle external call and valuation write.
+/// - `batch_register_properties` — identity/compliance external calls and
+///   atomic batch writes.
+/// - `batch_transfer_properties`, `batch_transfer_properties_to_multiple`, and
+///   `batch_update_metadata` — batch ownership/metadata state transitions.
+///
+/// `release_escrow` is protected through the guarded `transfer_property` call
+/// it delegates to; it must not take the guard itself, because the nested
+/// `enter()` would be rejected. Read-only messages (`get_dynamic_fee`,
+/// `check_account_compliance`) do not mutate state and do not take the guard.
+/// Internal helpers (`check_compliance`, `check_identity_requirements`) are
+/// always called from already-guarded entry points.
+///
 /// # Example
 /// ```ignore
 /// non_reentrant!(self, {

@@ -448,13 +448,6 @@ pub mod propchain_contracts {
         pub max_gas_used: u64,
     }
 
-    /// Hard upper bound for [`BatchConfig::max_batch_size`].
-    ///
-    /// Batch calls are bounded so that a single transaction cannot exceed the
-    /// block's work limit. `update_batch_config` rejects any value outside
-    /// `1..=MAX_BATCH_SIZE_CEILING`.
-    pub const MAX_BATCH_SIZE_CEILING: u32 = 200;
-
     /// Configuration for batch operations
     #[derive(
         Debug,
@@ -2677,10 +2670,6 @@ pub mod propchain_contracts {
         ///
         /// If any property metadata is invalid or any pre-check fails, the entire
         /// batch is rejected and no state changes are applied.
-        ///
-        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
-        /// [`Error::BatchSizeExceeded`] when `properties.len()` exceeds the
-        /// configured `max_batch_size`.
         #[ink(message)]
         pub fn batch_register_properties(
             &mut self,
@@ -2692,79 +2681,77 @@ pub mod propchain_contracts {
             }
             self.validate_batch_size(properties.len())?;
 
-            let caller = self.env().caller();
+            non_reentrant!(self, {
+                let caller = self.env().caller();
 
-            // Ensure the caller meets identity and compliance requirements before any state changes.
-            self.check_identity_requirements(caller)?;
-            self.check_compliance(caller)?;
+                // Ensure the caller meets identity and compliance requirements before any state changes.
+                self.check_identity_requirements(caller)?;
+                self.check_compliance(caller)?;
 
-            // Validate all properties before mutating state to ensure atomic behavior.
-            for metadata in &properties {
-                Self::validate_metadata(metadata)?;
-            }
+                // Validate all properties before mutating state to ensure atomic behavior.
+                for metadata in &properties {
+                    Self::validate_metadata(metadata)?;
+                }
 
-            let timestamp = self.env().block_timestamp();
-            let property_count_start = self.property_count;
-            let mut property_ids = Vec::new();
-            let mut owner_props = self.owner_properties.get(caller).unwrap_or_default();
+                let timestamp = self.env().block_timestamp();
+                let property_count_start = self.property_count;
+                let mut property_ids = Vec::new();
+                let mut owner_props = self.owner_properties.get(caller).unwrap_or_default();
 
-            for metadata in properties {
-                let property_id = property_count_start + property_ids.len() as u64 + 1;
-                let property_info = PropertyInfo {
-                    id: property_id,
+                for metadata in properties {
+                    let property_id = property_count_start + property_ids.len() as u64 + 1;
+                    let property_info = PropertyInfo {
+                        id: property_id,
+                        owner: caller,
+                        metadata,
+                        registered_at: timestamp,
+                    };
+
+                    self.properties.insert(property_id, &property_info);
+                    owner_props.push(property_id);
+                    property_ids.push(property_id);
+
+                    self.cached_analytics.total_valuation += property_info.metadata.valuation;
+                    self.cached_analytics.total_size += property_info.metadata.size;
+                }
+
+                self.property_count = property_count_start + property_ids.len() as u64;
+                self.owner_properties.insert(caller, &owner_props);
+                self.cached_analytics.property_count += property_ids.len() as u64;
+                self.cached_analytics.last_updated = timestamp;
+
+                let transaction_hash: Hash = [0u8; 32].into();
+                self.env().emit_event(BatchPropertiesRegistered {
                     owner: caller,
-                    metadata,
-                    registered_at: timestamp,
+                    event_version: 1,
+                    property_ids: property_ids.clone(),
+                    count: property_ids.len() as u64,
+                    timestamp,
+                    block_number: self.env().block_number(),
+                    transaction_hash,
+                });
+
+                let metrics = BatchMetrics {
+                    total_items: property_ids.len() as u32,
+                    successful_items: property_ids.len() as u32,
+                    failed_items: 0,
+                    early_terminated: false,
                 };
+                self.record_batch_operation(0, &metrics);
+                self.track_gas_usage("batch_register_properties".as_bytes());
+                self.log_audit_event(
+                    caller,
+                    SecurityEventType::BatchOperation,
+                    SecuritySeverity::Low,
+                    0,
+                    metrics.total_items,
+                );
 
-                self.properties.insert(property_id, &property_info);
-                owner_props.push(property_id);
-                property_ids.push(property_id);
-
-                self.cached_analytics.total_valuation += property_info.metadata.valuation;
-                self.cached_analytics.total_size += property_info.metadata.size;
-            }
-
-            self.property_count = property_count_start + property_ids.len() as u64;
-            self.owner_properties.insert(caller, &owner_props);
-            self.cached_analytics.property_count += property_ids.len() as u64;
-            self.cached_analytics.last_updated = timestamp;
-
-            let transaction_hash: Hash = [0u8; 32].into();
-            self.env().emit_event(BatchPropertiesRegistered {
-                owner: caller,
-                event_version: 1,
-                property_ids: property_ids.clone(),
-                count: property_ids.len() as u64,
-                timestamp,
-                block_number: self.env().block_number(),
-                transaction_hash,
-            });
-
-            let metrics = BatchMetrics {
-                total_items: property_ids.len() as u32,
-                successful_items: property_ids.len() as u32,
-                failed_items: 0,
-                early_terminated: false,
-            };
-            self.record_batch_operation(0, &metrics);
-            self.track_gas_usage("batch_register_properties".as_bytes());
-            self.log_audit_event(
-                caller,
-                SecurityEventType::BatchOperation,
-                SecuritySeverity::Low,
-                0,
-                metrics.total_items,
-            );
-
-            Ok(property_ids)
+                Ok(property_ids)
+            })
         }
 
-        /// Batch transfers multiple properties to the same recipient.
-        ///
-        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
-        /// [`Error::BatchSizeExceeded`] when `property_ids.len()` exceeds the
-        /// configured `max_batch_size`.
+        /// Batch transfers multiple properties to the same recipient
         #[ink(message)]
         pub fn batch_transfer_properties(
             &mut self,
@@ -2778,95 +2765,91 @@ pub mod propchain_contracts {
             self.validate_batch_size(property_ids.len())?;
             Self::ensure_not_zero_address(to)?;
 
-            let caller = self.env().caller();
-            Self::ensure_not_self(caller, to)?;
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                Self::ensure_not_self(caller, to)?;
 
-            // Phase 1: Validate all properties (atomic — fail on first error)
-            for &property_id in &property_ids {
-                let property = self
-                    .properties
-                    .get(property_id)
-                    .ok_or(Error::PropertyNotFound)?;
+                // Phase 1: Validate all properties (atomic — fail on first error)
+                for &property_id in &property_ids {
+                    let property = self
+                        .properties
+                        .get(property_id)
+                        .ok_or(Error::PropertyNotFound)?;
 
-                let approved = self.approvals.get(property_id);
-                if property.owner != caller && Some(caller) != approved {
-                    return Err(Error::Unauthorized);
+                    let approved = self.approvals.get(property_id);
+                    if property.owner != caller && Some(caller) != approved {
+                        return Err(Error::Unauthorized);
+                    }
                 }
-            }
 
-            // Capture the original owner
-            let from = self
-                .properties
-                .get(property_ids[0])
-                .ok_or(Error::PropertyNotFound)?
-                .owner;
-
-            // Phase 2: Optimized execution — batch storage reads/writes per owner
-            // Read owner_properties for `from` once, remove all in one pass
-            let mut from_props = self.owner_properties.get(from).unwrap_or_default();
-            from_props.retain(|id| !property_ids.contains(id));
-            self.owner_properties.insert(from, &from_props);
-
-            // Accumulate `to` owner additions, write once
-            let mut to_props = self.owner_properties.get(to).unwrap_or_default();
-
-            for &property_id in &property_ids {
-                let mut property = self
+                // Capture the original owner
+                let from = self
                     .properties
-                    .get(property_id)
-                    .ok_or(Error::PropertyNotFound)?;
+                    .get(property_ids[0])
+                    .ok_or(Error::PropertyNotFound)?
+                    .owner;
 
-                property.owner = to;
-                self.properties.insert(property_id, &property);
-                self.property_owners.insert(property_id, &to);
-                self.approvals.remove(property_id);
-                to_props.push(property_id);
-            }
+                // Phase 2: Optimized execution — batch storage reads/writes per owner
+                // Read owner_properties for `from` once, remove all in one pass
+                let mut from_props = self.owner_properties.get(from).unwrap_or_default();
+                from_props.retain(|id| !property_ids.contains(id));
+                self.owner_properties.insert(from, &from_props);
 
-            // Single write for `to` owner properties
-            self.owner_properties.insert(to, &to_props);
+                // Accumulate `to` owner additions, write once
+                let mut to_props = self.owner_properties.get(to).unwrap_or_default();
 
-            // Emit events
-            let transaction_hash: Hash = [0u8; 32].into();
-            self.env().emit_event(BatchPropertyTransferred {
-                from,
-                to,
-                event_version: 1,
-                property_ids: property_ids.clone(),
-                count: property_ids.len() as u64,
-                timestamp: self.env().block_timestamp(),
-                block_number: self.env().block_number(),
-                transaction_hash,
-                transferred_by: caller,
-            });
+                for &property_id in &property_ids {
+                    let mut property = self
+                        .properties
+                        .get(property_id)
+                        .ok_or(Error::PropertyNotFound)?;
 
-            let metrics = BatchMetrics {
-                total_items: property_ids.len() as u32,
-                successful_items: property_ids.len() as u32,
-                failed_items: 0,
-                early_terminated: false,
-            };
-            self.record_batch_operation(1, &metrics);
-            self.track_gas_usage("batch_transfer_properties".as_bytes());
+                    property.owner = to;
+                    self.properties.insert(property_id, &property);
+                    self.property_owners.insert(property_id, &to);
+                    self.approvals.remove(property_id);
+                    to_props.push(property_id);
+                }
 
-            self.log_audit_event(
-                caller,
-                SecurityEventType::BatchOperation,
-                SecuritySeverity::Low,
-                0,
-                property_ids.len() as u32,
-            );
+                // Single write for `to` owner properties
+                self.owner_properties.insert(to, &to_props);
 
-            Ok(())
+                // Emit events
+                let transaction_hash: Hash = [0u8; 32].into();
+                self.env().emit_event(BatchPropertyTransferred {
+                    from,
+                    to,
+                    event_version: 1,
+                    property_ids: property_ids.clone(),
+                    count: property_ids.len() as u64,
+                    timestamp: self.env().block_timestamp(),
+                    block_number: self.env().block_number(),
+                    transaction_hash,
+                    transferred_by: caller,
+                });
+
+                let metrics = BatchMetrics {
+                    total_items: property_ids.len() as u32,
+                    successful_items: property_ids.len() as u32,
+                    failed_items: 0,
+                    early_terminated: false,
+                };
+                self.record_batch_operation(1, &metrics);
+                self.track_gas_usage("batch_transfer_properties".as_bytes());
+
+                self.log_audit_event(
+                    caller,
+                    SecurityEventType::BatchOperation,
+                    SecuritySeverity::Low,
+                    0,
+                    property_ids.len() as u32,
+                );
+
+                Ok(())
+            })
         }
 
-        /// Batch updates metadata for multiple properties.
-        ///
-        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
-        /// [`Error::BatchSizeExceeded`] when `updates.len()` exceeds the
-        /// configured `max_batch_size`. Processing stops once
-        /// `max_failure_threshold` item failures have been recorded and the
-        /// returned metrics mark the call as `early_terminated`.
+        /// Batch updates metadata for multiple properties
         #[ink(message)]
         pub fn batch_update_metadata(
             &mut self,
@@ -2878,102 +2861,100 @@ pub mod propchain_contracts {
             }
             self.validate_batch_size(updates.len())?;
 
-            let caller = self.env().caller();
-            let total_items = updates.len() as u32;
-            let mut successes = Vec::new();
-            let mut failures = Vec::new();
-            let mut early_terminated = false;
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                let total_items = updates.len() as u32;
+                let mut successes = Vec::new();
+                let mut failures = Vec::new();
+                let mut early_terminated = false;
 
-            for (i, (property_id, metadata)) in updates.into_iter().enumerate() {
-                if failures.len() >= self.batch_config.max_failure_threshold as usize {
-                    early_terminated = true;
-                    break;
-                }
+                for (i, (property_id, metadata)) in updates.into_iter().enumerate() {
+                    if failures.len() >= self.batch_config.max_failure_threshold as usize {
+                        early_terminated = true;
+                        break;
+                    }
 
-                // Validate property exists
-                let property = match self.properties.get(property_id) {
-                    Some(p) => p,
-                    None => {
+                    // Validate property exists
+                    let property = match self.properties.get(property_id) {
+                        Some(p) => p,
+                        None => {
+                            failures.push(BatchItemFailure {
+                                index: i as u32,
+                                item_id: property_id,
+                                error: Error::PropertyNotFound,
+                            });
+                            continue;
+                        }
+                    };
+
+                    // Validate ownership
+                    if property.owner != caller {
                         failures.push(BatchItemFailure {
                             index: i as u32,
                             item_id: property_id,
-                            error: Error::PropertyNotFound,
+                            error: Error::Unauthorized,
                         });
                         continue;
                     }
+
+                    // Validate metadata
+                    if let Err(e) = Self::validate_metadata(&metadata) {
+                        failures.push(BatchItemFailure {
+                            index: i as u32,
+                            item_id: property_id,
+                            error: e,
+                        });
+                        continue;
+                    }
+
+                    // Apply update
+                    let mut property = property;
+                    property.metadata = metadata;
+                    self.properties.insert(property_id, &property);
+                    successes.push(property_id);
+                }
+
+                // Emit existing batch event for successes
+                if !successes.is_empty() {
+                    let transaction_hash: Hash = [0u8; 32].into();
+                    self.env().emit_event(BatchMetadataUpdated {
+                        owner: caller,
+                        event_version: 1,
+                        property_ids: successes.clone(),
+                        count: successes.len() as u64,
+                        timestamp: self.env().block_timestamp(),
+                        block_number: self.env().block_number(),
+                        transaction_hash,
+                    });
+                }
+
+                let metrics = BatchMetrics {
+                    total_items,
+                    successful_items: successes.len() as u32,
+                    failed_items: failures.len() as u32,
+                    early_terminated,
                 };
 
-                // Validate ownership
-                if property.owner != caller {
-                    failures.push(BatchItemFailure {
-                        index: i as u32,
-                        item_id: property_id,
-                        error: Error::Unauthorized,
-                    });
-                    continue;
-                }
+                self.record_batch_operation(2, &metrics);
+                self.track_gas_usage("batch_update_metadata".as_bytes());
 
-                // Validate metadata
-                if let Err(e) = Self::validate_metadata(&metadata) {
-                    failures.push(BatchItemFailure {
-                        index: i as u32,
-                        item_id: property_id,
-                        error: e,
-                    });
-                    continue;
-                }
+                self.log_audit_event(
+                    caller,
+                    SecurityEventType::BatchOperation,
+                    SecuritySeverity::Low,
+                    0,
+                    total_items,
+                );
 
-                // Apply update
-                let mut property = property;
-                property.metadata = metadata;
-                self.properties.insert(property_id, &property);
-                successes.push(property_id);
-            }
-
-            // Emit existing batch event for successes
-            if !successes.is_empty() {
-                let transaction_hash: Hash = [0u8; 32].into();
-                self.env().emit_event(BatchMetadataUpdated {
-                    owner: caller,
-                    event_version: 1,
-                    property_ids: successes.clone(),
-                    count: successes.len() as u64,
-                    timestamp: self.env().block_timestamp(),
-                    block_number: self.env().block_number(),
-                    transaction_hash,
-                });
-            }
-
-            let metrics = BatchMetrics {
-                total_items,
-                successful_items: successes.len() as u32,
-                failed_items: failures.len() as u32,
-                early_terminated,
-            };
-
-            self.record_batch_operation(2, &metrics);
-            self.track_gas_usage("batch_update_metadata".as_bytes());
-
-            self.log_audit_event(
-                caller,
-                SecurityEventType::BatchOperation,
-                SecuritySeverity::Low,
-                0,
-                total_items,
-            );
-
-            Ok(BatchResult {
-                successes,
-                failures,
-                metrics,
+                Ok(BatchResult {
+                    successes,
+                    failures,
+                    metrics,
+                })
             })
         }
 
-        /// Transfers multiple properties to different recipients.
-        ///
-        /// Returns [`Error::ValueOutOfBounds`] for an empty batch and
-        /// [`Error::BatchSizeExceeded`] when `transfers.len()` exceeds the
-        /// configured `max_batch_size`.
+        /// Transfers multiple properties to different recipients
         #[ink(message)]
         pub fn batch_transfer_properties_to_multiple(
             &mut self,
@@ -2985,93 +2966,97 @@ pub mod propchain_contracts {
             }
             self.validate_batch_size(transfers.len())?;
 
-            let caller = self.env().caller();
-            for (_, to) in &transfers {
-                Self::ensure_not_zero_address(*to)?;
-                Self::ensure_not_self(caller, *to)?;
-            }
-
-            // Phase 1: Validate all transfers (atomic)
-            for (property_id, _) in &transfers {
-                let property = self
-                    .properties
-                    .get(property_id)
-                    .ok_or(Error::PropertyNotFound)?;
-
-                let approved = self.approvals.get(property_id);
-                if property.owner != caller && Some(caller) != approved {
-                    return Err(Error::Unauthorized);
+            non_reentrant!(self, {
+                let caller = self.env().caller();
+                for (_, to) in &transfers {
+                    Self::ensure_not_zero_address(*to)?;
+                    Self::ensure_not_self(caller, *to)?;
                 }
-            }
 
-            // Phase 2: Group by from-owner and to-owner for batched writes
-            let transfer_ids: Vec<u64> = transfers.iter().map(|(id, _)| *id).collect();
+                // Phase 1: Validate all transfers (atomic)
+                for (property_id, _) in &transfers {
+                    let property = self
+                        .properties
+                        .get(property_id)
+                        .ok_or(Error::PropertyNotFound)?;
 
-            // Remove all transferred properties from caller's list in one pass
-            let mut from_props = self.owner_properties.get(caller).unwrap_or_default();
-            from_props.retain(|id| !transfer_ids.contains(id));
-            self.owner_properties.insert(caller, &from_props);
-
-            // Group additions by recipient to minimize writes
-            let mut recipient_additions: Vec<(AccountId, Vec<u64>)> = Vec::new();
-
-            for (property_id, to) in &transfers {
-                let mut property = self
-                    .properties
-                    .get(property_id)
-                    .ok_or(Error::PropertyNotFound)?;
-
-                property.owner = *to;
-                self.properties.insert(property_id, &property);
-                self.property_owners.insert(property_id, to);
-                self.approvals.remove(property_id);
-
-                // Accumulate by recipient
-                if let Some(entry) = recipient_additions.iter_mut().find(|(addr, _)| addr == to) {
-                    entry.1.push(*property_id);
-                } else {
-                    recipient_additions.push((*to, vec![*property_id]));
+                    let approved = self.approvals.get(property_id);
+                    if property.owner != caller && Some(caller) != approved {
+                        return Err(Error::Unauthorized);
+                    }
                 }
-            }
 
-            // Batch write per recipient
-            for (recipient, new_ids) in recipient_additions {
-                let mut recipient_props = self.owner_properties.get(recipient).unwrap_or_default();
-                recipient_props.extend(new_ids);
-                self.owner_properties.insert(recipient, &recipient_props);
-            }
+                // Phase 2: Group by from-owner and to-owner for batched writes
+                let transfer_ids: Vec<u64> = transfers.iter().map(|(id, _)| *id).collect();
 
-            // Emit event
-            let transaction_hash: Hash = [0u8; 32].into();
-            self.env().emit_event(BatchPropertyTransferredToMultiple {
-                from: caller,
-                event_version: 1,
-                transfers: transfers.clone(),
-                count: transfers.len() as u64,
-                timestamp: self.env().block_timestamp(),
-                block_number: self.env().block_number(),
-                transaction_hash,
-                transferred_by: caller,
-            });
+                // Remove all transferred properties from caller's list in one pass
+                let mut from_props = self.owner_properties.get(caller).unwrap_or_default();
+                from_props.retain(|id| !transfer_ids.contains(id));
+                self.owner_properties.insert(caller, &from_props);
 
-            let metrics = BatchMetrics {
-                total_items: transfers.len() as u32,
-                successful_items: transfers.len() as u32,
-                failed_items: 0,
-                early_terminated: false,
-            };
-            self.record_batch_operation(3, &metrics);
-            self.track_gas_usage("batch_transfer_properties_to_multiple".as_bytes());
+                // Group additions by recipient to minimize writes
+                let mut recipient_additions: Vec<(AccountId, Vec<u64>)> = Vec::new();
 
-            self.log_audit_event(
-                caller,
-                SecurityEventType::BatchOperation,
-                SecuritySeverity::Low,
-                0,
-                transfers.len() as u32,
-            );
+                for (property_id, to) in &transfers {
+                    let mut property = self
+                        .properties
+                        .get(property_id)
+                        .ok_or(Error::PropertyNotFound)?;
 
-            Ok(())
+                    property.owner = *to;
+                    self.properties.insert(property_id, &property);
+                    self.property_owners.insert(property_id, to);
+                    self.approvals.remove(property_id);
+
+                    // Accumulate by recipient
+                    if let Some(entry) = recipient_additions.iter_mut().find(|(addr, _)| addr == to)
+                    {
+                        entry.1.push(*property_id);
+                    } else {
+                        recipient_additions.push((*to, vec![*property_id]));
+                    }
+                }
+
+                // Batch write per recipient
+                for (recipient, new_ids) in recipient_additions {
+                    let mut recipient_props =
+                        self.owner_properties.get(recipient).unwrap_or_default();
+                    recipient_props.extend(new_ids);
+                    self.owner_properties.insert(recipient, &recipient_props);
+                }
+
+                // Emit event
+                let transaction_hash: Hash = [0u8; 32].into();
+                self.env().emit_event(BatchPropertyTransferredToMultiple {
+                    from: caller,
+                    event_version: 1,
+                    transfers: transfers.clone(),
+                    count: transfers.len() as u64,
+                    timestamp: self.env().block_timestamp(),
+                    block_number: self.env().block_number(),
+                    transaction_hash,
+                    transferred_by: caller,
+                });
+
+                let metrics = BatchMetrics {
+                    total_items: transfers.len() as u32,
+                    successful_items: transfers.len() as u32,
+                    failed_items: 0,
+                    early_terminated: false,
+                };
+                self.record_batch_operation(3, &metrics);
+                self.track_gas_usage("batch_transfer_properties_to_multiple".as_bytes());
+
+                self.log_audit_event(
+                    caller,
+                    SecurityEventType::BatchOperation,
+                    SecuritySeverity::Low,
+                    0,
+                    transfers.len() as u32,
+                );
+
+                Ok(())
+            })
         }
 
         /// Approves an account to transfer a specific property
@@ -3682,6 +3667,20 @@ pub mod propchain_contracts {
             Ok(())
         }
 
+        /// Test-only probe for reentrancy-guard coverage tests.
+        #[cfg(test)]
+        pub(crate) fn reentrancy_guard_locked_for_tests(&self) -> bool {
+            self.reentrancy_guard.is_locked()
+        }
+
+        /// Test-only helper to simulate an active reentrant call.
+        #[cfg(test)]
+        pub(crate) fn lock_reentrancy_guard_for_tests(&mut self) {
+            self.reentrancy_guard
+                .enter()
+                .expect("a fresh reentrancy guard is unlocked");
+        }
+
         /// Gas Monitoring: Tracks gas usage for operations
         #[ink(message)]
         pub fn get_gas_metrics(&self) -> GasMetrics {
@@ -3706,11 +3705,6 @@ pub mod propchain_contracts {
         }
 
         /// Admin-only: update batch operation configuration.
-        ///
-        /// Requires `max_batch_size` in `1..=MAX_BATCH_SIZE_CEILING` and
-        /// `max_failure_threshold` in `1..=max_batch_size`. Invalid values are
-        /// rejected with [`Error::InvalidMetadata`] and leave the stored
-        /// configuration unchanged.
         #[ink(message)]
         pub fn update_batch_config(
             &mut self,
@@ -3728,7 +3722,7 @@ pub mod propchain_contracts {
                 );
                 return Err(Error::Unauthorized);
             }
-            if max_batch_size == 0 || max_batch_size > MAX_BATCH_SIZE_CEILING {
+            if max_batch_size == 0 || max_batch_size > 200 {
                 return Err(Error::InvalidMetadata);
             }
             if max_failure_threshold == 0 || max_failure_threshold > max_batch_size {
@@ -5024,6 +5018,321 @@ mod tests_pause {
 // tests into the default run, these unit-level fallbacks pin the same
 // flows with the in-process `ink::test` backend so that
 // `cargo test --workspace` always covers them.
+#[cfg(test)]
+mod registry_fallback_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry};
+
+    fn metadata(location: &str) -> PropertyMetadata {
+        PropertyMetadata {
+            location: location.into(),
+            size: 100,
+            legal_description: "Fallback coverage deed".into(),
+            valuation: 5_000,
+            documents_url: "ipfs://fallback".into(),
+        }
+    }
+
+    #[ink::test]
+    fn register_property_flow_runs_in_the_default_test_suite() {
+        let mut contract = PropertyRegistry::new();
+        let owner = test::default_accounts::<DefaultEnvironment>().alice;
+
+        let first = contract
+            .register_property(metadata("Fallback One"))
+            .expect("first registration");
+        let second = contract
+            .register_property(metadata("Fallback Two"))
+            .expect("second registration");
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert_eq!(contract.property_count(), 2);
+
+        let stored = contract.get_property(first).expect("should exist");
+        assert_eq!(stored.owner, owner);
+        assert_eq!(stored.metadata.location, "Fallback One");
+        assert_eq!(stored.metadata.valuation, 5_000);
+
+        let owned = contract.get_owner_properties(owner);
+        assert_eq!(owned, vec![1, 2]);
+    }
+
+    #[ink::test]
+    fn register_property_rejects_invalid_metadata() {
+        let mut contract = PropertyRegistry::new();
+
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "".into(),
+                size: 100,
+                legal_description: "Missing location".into(),
+                valuation: 5_000,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::InvalidMetadata)
+        );
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "Too Small".into(),
+                size: 0,
+                legal_description: "Below MIN_PROPERTY_SIZE".into(),
+                valuation: 5_000,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(
+            contract.register_property(PropertyMetadata {
+                location: "No Value".into(),
+                size: 100,
+                legal_description: "Below MIN_VALUATION".into(),
+                valuation: 0,
+                documents_url: "ipfs://fallback".into(),
+            }),
+            Err(Error::ValueOutOfBounds)
+        );
+        assert_eq!(contract.property_count(), 0);
+    }
+
+    #[ink::test]
+    fn transfer_property_updates_owner_mappings_and_gates_callers() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Transferable"))
+            .expect("registration");
+
+        // A third party cannot move someone else's property.
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(
+            contract.transfer_property(property_id, accounts.bob),
+            Err(Error::Unauthorized)
+        );
+
+        // The current owner can.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        contract
+            .transfer_property(property_id, accounts.bob)
+            .expect("transfer");
+
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.bob
+        );
+        assert!(contract.get_owner_properties(accounts.alice).is_empty());
+        assert_eq!(
+            contract.get_owner_properties(accounts.bob),
+            vec![property_id]
+        );
+
+        // And the new owner can pass it on again.
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        contract
+            .transfer_property(property_id, accounts.charlie)
+            .expect("re-transfer");
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.charlie
+        );
+    }
+
+    #[ink::test]
+    fn escrow_lifecycle_covers_release_refund_and_authorization() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Escrowed"))
+            .expect("registration");
+
+        // Seller-side validation errors.
+        assert_eq!(
+            contract.create_escrow(999, accounts.bob, 1_000),
+            Err(Error::PropertyNotFound)
+        );
+        assert_eq!(
+            contract.create_escrow(property_id, accounts.bob, 0),
+            Err(Error::ValueOutOfBounds)
+        );
+
+        let escrow_id = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("escrow creation");
+        let escrow = contract.get_escrow(escrow_id).expect("should exist");
+        assert_eq!(escrow.buyer, accounts.bob);
+        assert_eq!(escrow.seller, accounts.alice);
+        assert!(!escrow.released);
+
+        // Third parties can neither release nor refund.
+        test::set_caller::<DefaultEnvironment>(accounts.charlie);
+        assert_eq!(contract.release_escrow(escrow_id), Err(Error::Unauthorized));
+        assert_eq!(contract.refund_escrow(escrow_id), Err(Error::Unauthorized));
+
+        // The seller refunds; the escrow is then closed for good.
+        test::set_caller::<DefaultEnvironment>(accounts.alice);
+        contract.refund_escrow(escrow_id).expect("refund");
+        assert!(
+            contract
+                .get_escrow(escrow_id)
+                .expect("should exist")
+                .released
+        );
+        assert_eq!(
+            contract.refund_escrow(escrow_id),
+            Err(Error::EscrowAlreadyReleased)
+        );
+    }
+
+    #[ink::test]
+    fn escrow_release_by_buyer_surfaces_the_self_transfer_guard() {
+        // Known defect (documented here so a fix cannot slip silently):
+        // release_escrow delegates to transfer_property(property, buyer)
+        // while the caller IS the buyer, so ensure_not_self rejects every
+        // release with SelfTransferNotAllowed. The happy path cannot be
+        // exercised until release_escrow routes the ownership move through
+        // an internal helper that skips the caller==recipient guard.
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata("Sold Via Escrow"))
+            .expect("registration");
+        let escrow_id = contract
+            .create_escrow(property_id, accounts.bob, 1_000)
+            .expect("escrow creation");
+
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        assert_eq!(
+            contract.release_escrow(escrow_id),
+            Err(Error::SelfTransferNotAllowed)
+        );
+
+        // Nothing moved: ownership and escrow state are untouched.
+        assert_eq!(
+            contract
+                .get_property(property_id)
+                .expect("should exist")
+                .owner,
+            accounts.alice
+        );
+        assert!(
+            !contract
+                .get_escrow(escrow_id)
+                .expect("should exist")
+                .released
+        );
+    }
+}
+
+#[cfg(test)]
+mod reentrancy_coverage_tests {
+    use ink::env::{test, DefaultEnvironment};
+    use propchain_traits::PropertyMetadata;
+
+    use super::propchain_contracts::{Error, PropertyRegistry};
+
+    fn metadata(index: u64) -> PropertyMetadata {
+        PropertyMetadata {
+            location: format!("Reentrancy Property {}", index),
+            size: 100 + index,
+            legal_description: "Reentrancy coverage deed".into(),
+            valuation: 5_000 + index as u128,
+            documents_url: "ipfs://reentrancy-coverage".into(),
+        }
+    }
+
+    #[ink::test]
+    fn batch_external_call_and_transfer_paths_reject_reentrant_calls() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata(1))
+            .expect("initial registration");
+        assert!(!contract.reentrancy_guard_locked_for_tests());
+
+        contract.lock_reentrancy_guard_for_tests();
+        assert!(contract.reentrancy_guard_locked_for_tests());
+
+        assert_eq!(
+            contract.batch_register_properties(vec![metadata(2)]),
+            Err(Error::ReentrantCall)
+        );
+        assert_eq!(
+            contract.batch_transfer_properties(vec![property_id], accounts.bob),
+            Err(Error::ReentrantCall)
+        );
+        assert_eq!(
+            contract.batch_update_metadata(vec![(property_id, metadata(3))]),
+            Err(Error::ReentrantCall)
+        );
+        assert_eq!(
+            contract.batch_transfer_properties_to_multiple(vec![(property_id, accounts.bob)]),
+            Err(Error::ReentrantCall)
+        );
+        // A rejected enter() must not release the lock held by the outer call.
+        assert!(contract.reentrancy_guard_locked_for_tests());
+        assert_eq!(contract.property_count(), 1);
+    }
+
+    #[ink::test]
+    fn batch_paths_release_the_guard_on_success_and_error() {
+        let accounts = test::default_accounts::<DefaultEnvironment>();
+        let mut contract = PropertyRegistry::new();
+        let property_id = contract
+            .register_property(metadata(1))
+            .expect("initial registration");
+
+        contract
+            .batch_register_properties(vec![metadata(2)])
+            .expect("batch registration");
+        assert!(!contract.reentrancy_guard_locked_for_tests());
+
+        // An error raised inside the guarded body still unlocks the guard.
+        let invalid = PropertyMetadata {
+            location: String::new(),
+            size: 100,
+            legal_description: "Invalid location".into(),
+            valuation: 5_000,
+            documents_url: "ipfs://reentrancy-coverage".into(),
+        };
+        assert_eq!(
+            contract.batch_register_properties(vec![invalid]),
+            Err(Error::InvalidMetadata)
+        );
+        assert!(!contract.reentrancy_guard_locked_for_tests());
+
+        assert_eq!(
+            contract.batch_transfer_properties(vec![999], accounts.bob),
+            Err(Error::PropertyNotFound)
+        );
+        assert!(!contract.reentrancy_guard_locked_for_tests());
+
+        assert_eq!(
+            contract.batch_transfer_properties_to_multiple(vec![(999, accounts.bob)]),
+            Err(Error::PropertyNotFound)
+        );
+        assert!(!contract.reentrancy_guard_locked_for_tests());
+
+        contract
+            .batch_transfer_properties(vec![property_id], accounts.bob)
+            .expect("batch transfer");
+        assert!(!contract.reentrancy_guard_locked_for_tests());
+
+        test::set_caller::<DefaultEnvironment>(accounts.bob);
+        let result = contract
+            .batch_update_metadata(vec![(property_id, metadata(10))])
+            .expect("batch metadata update");
+        assert_eq!(result.successes, vec![property_id]);
+        assert!(!contract.reentrancy_guard_locked_for_tests());
+    }
+}
+
 #[cfg(test)]
 mod registry_fallback_tests {
     use ink::env::{test, DefaultEnvironment};
